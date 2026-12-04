@@ -1119,8 +1119,25 @@ static const struct ktest_case smp_cases[] = {
     { "tlb_shootdown_ipi", test_smp_tlb_shootdown },
 };
 
+/* Sample at a quiet boundary: the forced swap test has reset its
+ * watermark, and the probe joins its thread and reaps its fork child. */
+static void test_smp_shared_mm(void) {
+    uint32_t before = pmm_free_pages();
+    struct task *probe = task_spawn_path("/bin/smpvm");
+    KT_ASSERT(probe != NULL);
+    reap_expect(probe, 0);
+    uint32_t after = pmm_free_pages();
+    if (before != after)
+        kprintf("  shared mm: free pages before %u, after %u\n", before, after);
+    KT_ASSERT(before == after);
+}
+
 int ktest_run_smp(void) {
     run_cases("smp", smp_cases, sizeof(smp_cases) / sizeof(smp_cases[0]));
+    if (smp_cpus_online() >= 2) {
+        const struct ktest_case probe = { "smp_shared_mm", test_smp_shared_mm };
+        run_cases("shared mm", &probe, 1);
+    }
     sched_set_policy(SCHED_PRIORITY);
     return failed;
 }

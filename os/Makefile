@@ -3,10 +3,13 @@
 
 PYTHON ?= python
 
-.PHONY: all run test test1 shell clean
+.PHONY: all image run test test1 verify shell clean
 
 all:
 	$(PYTHON) build.py
+
+image:
+	$(PYTHON) build.py image
 
 run:
 	$(PYTHON) build.py run
@@ -16,6 +19,9 @@ test:
 
 test1:
 	$(PYTHON) build.py test -smp 1
+
+verify:
+	$(PYTHON) build.py verify
 
 shell:
 	$(PYTHON) tools/test_shell.py

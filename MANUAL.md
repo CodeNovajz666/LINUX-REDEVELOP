@@ -41,11 +41,21 @@ python build.py test -smp 1
 python tools/test_shell.py
 ```
 
-一键串跑（PowerShell）：
+一键串跑（v1.2.1 统一入口，任一阶段失败即返回非零）：
+
+```powershell
+python build.py verify
+```
+
+等价的手工串跑：
 
 ```powershell
 python build.py test -smp 2; python build.py test -smp 1; python tools/test_shell.py
 ```
+
+`build.py test` 与 `tools/test_shell.py` 使用独立的一次性磁盘
+（`build/test-hd.img`、`build/shell-hd.img`）；只有
+`python build.py image` 会重写交互盘 `build/novix-hd.img`（账户/文件丢失）。
 
 `Makefile` 等价封装（在 `os/` 下）：
 
@@ -54,9 +64,11 @@ python build.py test -smp 2; python build.py test -smp 1; python tools/test_shel
 | `make test` | `python build.py test -smp 2` |
 | `make test1` | `python build.py test -smp 1` |
 | `make shell` | `python tools/test_shell.py` |
+| `make verify` | `python build.py verify`（全套串跑） |
+| `make image` | `python build.py image`（重建交互盘，清空账户） |
 | `make run` | `python build.py run` |
 
-**当前基线（v1.2.0）**：门禁 1 = 52/52，门禁 2 = 52/52，门禁 3 = 126/126。
+**当前基线（v1.2.1）**：门禁 1 = 53/53，门禁 2 = 52/52，门禁 3 = 126/126。
 
 ---
 
@@ -64,7 +76,7 @@ python build.py test -smp 2; python build.py test -smp 1; python tools/test_shel
 
 | 层 | 载体 | 规模 | 覆盖 |
 |----|------|------|------|
-| 一、内核自测 | `kernel/ktest.c`，由 `kmain` 驱动 | 52 项 | 内核机制：内存、调度、COW、信号、管道、VMA/swap、SMP、磁盘、身份、osh 管道、调试报告、用户工具箱 |
+| 一、内核自测 | `kernel/ktest.c`，由 `kmain` 驱动 | 双核 53 项，单核 52 项 | 内核机制：内存、调度、COW、信号、管道、VMA/swap、SMP、磁盘、身份、osh 管道、调试报告、用户工具箱 |
 | 二、串口自动化 | `tools/test_shell.py` 驱动 QEMU `-serial stdio` | 126 项 | 端到端：内核 shell 全量回归、首启注册、登录世界、脚本化 shell、osh 调试命令、交互工具箱（v1.1.0）、交互检索与行编辑（v1.1.1）、线程与作业控制（v1.2.0）、断电存续 |
 | 三、辅助校验 | `tools/` 下若干脚本 | 随用随跑 | syscall 表一致性、ELF/GOT 检查、镜像 dump 等 |
 
@@ -86,7 +98,7 @@ python build.py test -smp 1   # 单核回归
 
 - 构建内核后，QEMU 无头运行，串口日志写入 `build/serial.log` 并回显到终端
 - 超时 180s；超时视为失败
-- 通过判据：串口出现 `GATES-OK` 与 `KTEST SUMMARY: 52/52 passed, 0 failed`
+- 通过判据：串口出现 `GATES-OK` 与 `NOVIX-BOOT-OK`，汇总为双核 53/53 或单核 52/52，失败数为零
 
 **退出码语义**
 
@@ -106,11 +118,11 @@ python build.py test -smp 1   # 单核回归
 | gate | 套件 | 断言要点 |
 |------|------|----------|
 | （early，无字母） | early（3 项） | 在**开中断前**运行：paging 测试会来回切 CR3，抢占 tick 会恢复错目录 |
-| C | ring3 hello | `/bin/hello` 以 ring3 运行、退出码 42、用户任务页**全回收**（此项不计入 52，是 kmain 里的独立检查） |
+| C | ring3 hello | `/bin/hello` 以 ring3 运行、退出码 42、用户任务页**全回收**（此项不计入自测总数，是 kmain 里的独立检查） |
 | D | multitasking（21 项） | 套件全过 + 页账目零泄漏 |
 | E | filesystem（7 项） | 套件全过 + 页账目零泄漏（fs 套件不 spawn 用户进程，故用 PMM 页为硬通货） |
-| F | vm（3 项） | 页**与** swap 槽零泄漏（水位强制拉高后校验再复原） |
-| G | smp（4 项） | AP 已上线后再跑；断言随在线核数自适应，故 `-smp 1` 亦全绿；**不做** PMM 快照（kswapd/AP 会合法移动页） |
+| F | vm（4 项） | 页**与** swap 槽零泄漏（水位强制拉高后校验再复原） |
+| G | smp（双核 5 项，单核 4 项） | AP 放行后运行。双核额外运行共享地址空间测试，只在该程序启动前与全部回收后比较 PMM 页数。 |
 | H | disk（4 项） | FAT32 挂载为根 + 驱动模型 + RTC；AP 活跃，FAT 锁跨核竞争是证明的一部分 |
 | I | uid（5 项） | 身份与权限边界；不做 PMM 快照（inode 缓存永久占用是设计使然） |
 | J | osh（4 项） | dup2 系统调用端到端 + 脚本工具链随镜像发行 + 调试报告内核侧断言 |
@@ -118,7 +130,7 @@ python build.py test -smp 1   # 单核回归
 `-smp 1` 与 `-smp 2` 双跑的意义：SMP 套件断言随核数自适应，单核跑用于**回归**，
 确保多核协议（`on_cpu` 所有权、TLB shootdown IPI）的修复没有在单核路径引入退化。
 
-### 4.3 52 项明细
+### 4.3 内核自测明细
 
 **early（3）** — 开中断前
 
@@ -175,7 +187,7 @@ python build.py test -smp 1   # 单核回归
 | `swap_roundtrip` | 强制水位触发的换出/换回往返（含 TLB shootdown IPI 计数断言） |
 | `thread_fork_mixed` | fork+线程混合后页计数守恒：线程里 fork COW 孪生并收割、互斥计数自检，退出后 `pmm_free_pages` 分页不少（v1.2.0，gate F 扩展） |
 
-**smp（4）** — gate G
+**smp（双核 5 项，单核 4 项）** — gate G
 
 | 项 | 验证内容 |
 |----|----------|
@@ -183,6 +195,7 @@ python build.py test -smp 1   # 单核回归
 | `spinlock_contention` | 10 万次自旋竞争计数**精确** |
 | `cross_cpu_run` | 六线程循环让出，必须共同覆盖两核；每线程经 `%gs` 始终观测到自己的 pid |
 | `tlb_shootdown_ipi` | TLB shootdown IPI 生效 |
+| `smp_shared_mm` | 仅多核运行。两个线程采样不同 APIC ID，共享新映射并观察另一个线程的解除映射。fork 后父子写入各自可见，全部回收后空闲物理页数恢复。 |
 
 **disk（4）** — gate H
 
@@ -379,19 +392,19 @@ wsl -d Ubuntu-22.04 -- bash -c "cd /mnt/d/Projects/LINUX-REDEVELOP/os && \
 - **SMP 拓扑要显式**：`-smp 2` 裸参数下 SeaBIOS 的 MP 表只报 1 CPU
   （gate G 自适应通过但只有单核）；`-smp 2,sockets=2,cores=1,threads=1`
   才能双核上线（见根 DESIGN.md 的 SeaBIOS 教训）
-- grub.cfg（2026-10-15 起）为**三菜单项**：默认 `Novix 1.2.0 -- run`
+- grub.cfg（2026-10-15 起）为**三菜单项**：默认 `Novix 1.2.1 -- run`
   （`root=/dev/hd0 interactive`，进注册/登录世界，登录后是用户态
-  shell osh）、第二项 `kernel self-test`（52 项自测后
+  shell osh）、第二项 `kernel self-test`（自测后
   `NOVIX-BOOT-OK` 停机）、第三项 `kernel debug shell`
-  （`console=debug`，52 项自测后进内核调试 shell `novix>`，可用
+  （`console=debug`，自测后进内核调试 shell `novix>`，可用
   ps/cpus/spawn 等调试命令；osh 也已内建 ps/cpus/mem/upt/kill 的
   只读版本，内核 shell 保留为急救路径）。
-  注意 run/debug 模式**每次开机先跑完全部 52 项自测再进 shell**
+  注意 run/debug 模式**每次开机先跑完全部适用的自测再进 shell**
   （开箱完整性门禁，约多花十几秒），登录提示出现前的大段 [TEST]
   输出不是卡死
 - **纯 ISO（无盘）也受支持**：去掉上面命令里的 `-drive` 整段即
   可——root 自动回退 ramfs，initrd 携带 /bin 与零账户 /etc，首启
-  注册向导照常工作（disk 套件如实 skipped，仍 52/52）。VMware 等
+  注册向导照常工作（disk 套件按现有规则跳过相应的有盘检查）。VMware 等
   不想挂虚拟硬盘的场景用这个路径
 
 ---
@@ -447,3 +460,4 @@ wsl -d Ubuntu-22.04 -- bash -c "cd /mnt/d/Projects/LINUX-REDEVELOP/os && \
 | v1.1.7 | 50（uid 增 euid_boundary） | 119 |
 | v1.1.8 | 51（fs 增 procfs，双跑） | 122（54 内核 shell + 66 首启/登录/工具箱 + 2 断电注册存续） |
 | **v1.2.0** | **52（vm 增 thread_fork_mixed）** | **126（54 + 70：线程跨核证据 + Ctrl-C 前后台语义）** |
+| **v1.2.1** | **53（SMP 增 smp_shared_mm：共享 mm 的 COW 兄弟可见性；smp=1 为 52）** | **126（无新增；磁盘隔离 + 串口标记校验）** |

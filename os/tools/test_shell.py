@@ -11,7 +11,7 @@ Three sessions (v1.0.0):
                wrong password rejected, shadow unreadable, passwd
                roundtrip, logout -> getty respawn, old password dead.
                (The shadow-only "kck" anchor keeps the shadow_roundtrip
-               ktest byte-exact on this same image -- see mkfatimg.py.)
+               ktest byte-exact on the generated image -- see mkfatimg.py.)
   session 3 -- fresh boot: the registered accounts survive poweroff
                (/etc lives on the FAT32 disk) and the registration wizard
                does NOT re-run -- straight to the login prompt, and only
@@ -24,7 +24,9 @@ import os, sys, subprocess, time, threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KERNEL = os.path.join(ROOT, 'build', 'kernel.elf')
-DISK = os.path.join(ROOT, 'build', 'novix-hd.img')
+# v1.2.1 disk isolation: the shell gate gets its own throw-away image; the
+# interactive disk (build/novix-hd.img) and its accounts are never touched.
+DISK = os.path.join(ROOT, 'build', 'shell-hd.img')
 
 QEMU = os.environ.get('QEMU')
 if not QEMU:
@@ -42,8 +44,8 @@ COMMANDS = []
 # The v1.0.0 out-of-box image ships no accounts: session 2 must land in
 # the first-boot registration wizard. A previous run of this script left
 # registered accounts on the disk (they survive poweroff -- that is the
-# feature under test), so rebuild the image from build/user (mkfatimg
-# needs no compiler; it takes seconds).
+# feature under test), so rebuild the throw-away image from build/user
+# (mkfatimg needs no compiler; it takes seconds).
 _user_dir = os.path.join(ROOT, 'build', 'user')
 if not os.path.exists(KERNEL) or not os.path.isdir(_user_dir):
     sys.exit('build/kernel.elf or build/user missing -- run `python build.py` first')
@@ -210,7 +212,7 @@ LOGIN_EXPECT = [
     ('osh procfs cpuinfo',   'ncpu 2'),
     ('osh procfs version',   'x86_64 -- a real OS'),
     ('osh date local',       'local (unix'),    # the RTC line, kernel-formatted
-    ('osh uname',            'Novix 1.2.0'),    # uname and the banners agree
+    ('osh uname',            'Novix 1.2.1'),    # uname and the banners agree
                                                 # on the version again (v1.1.0)
     # v1.1.1: the history ring numbers entries chronologically and retires
     # the oldest past 32 -- the listing shows the raw (pre-expansion) lines
@@ -241,7 +243,7 @@ LOGIN_COUNT_EXPECT = [
     # v1.0.0: 'cat /etc/motd | grep Novix > /tmp/x' + cat -- the needle
     # hits the boot banner (1), motd at each of the two logins (2) and the
     # redirected copy (1)
-    ('osh motd pipeline', 'Novix 1.2.0 -- a real OS', 4),
+    ('osh motd pipeline', 'Novix 1.2.1 -- a real OS', 4),
     # variable + redirect + pipe + grep + cat: two cats of derived files;
     # the echoed command lines only ever contain '$p-pipe', never the value
     ('osh var+pipe+redirect', 'zz-pipe', 2),

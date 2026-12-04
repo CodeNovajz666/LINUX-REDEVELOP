@@ -5,13 +5,20 @@ Novix build orchestration.
 Toolchain discovery: zig cc (clang+lld) as x86_64 cross compiler, rustc for
 the Rust module (paging.rs), QEMU to run. Works on Windows/Linux/macOS.
 
-  python build.py            build kernel + user programs
+  python build.py            build kernel + user programs (keep the interactive disk)
+  python build.py image      rebuild the interactive FAT disk too (wipes accounts)
   python build.py run        build, then boot QEMU (milestone C gate, then exit)
-  python build.py test       build, boot headless, check gate exit code
+  python build.py test       build, boot headless, verify the serial markers
+  python build.py verify     run the full gate matrix: test 2CPU, test 1CPU, shell
   python build.py clean      remove build artifacts
 
 Both `run` and `test` accept `-smp N` (default 2, v0.7.0): how many CPUs
 QEMU exposes. `-smp 1` is the single-core regression configuration.
+
+v1.2.1 disk isolation: `test` and `tools/test_shell.py` use their own
+throw-away images (build/test-hd.img, build/shell-hd.img); build/run never
+overwrite the interactive build/novix-hd.img unless it is missing or
+`image` was requested explicitly.
 
 v0.3.0 milestone C (see ROADMAP.md): the kernel is C + Rust -- paging.rs is
 compiled as a no_std staticlib and linked with the C objects; user programs
@@ -21,6 +28,9 @@ import os, sys, subprocess, shutil, struct
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(ROOT, 'build')
+INTERACTIVE_IMG = os.path.join(BUILD, 'novix-hd.img')   # user data lives here
+TEST_IMG = os.path.join(BUILD, 'test-hd.img')           # throw-away, kernel gate
+SHELL_IMG = os.path.join(BUILD, 'shell-hd.img')         # throw-away, shell gate
 
 # keep zig's global cache/tmp inside the project so builds are self-contained
 os.environ.setdefault('ZIG_GLOBAL_CACHE_DIR', os.path.join(BUILD, 'zig-cache'))
@@ -65,9 +75,18 @@ def find_rustc():
     sys.exit('rustc not found: set RUSTC=<path> or install the Rust toolchain '
              '(rustup target add x86_64-unknown-none)')
 
-ZIG = find_zig()
-QEMU = find_qemu()
-RUSTC = find_rustc()
+ZIG = QEMU = RUSTC = None
+
+def ensure_tools(qemu=False):
+    """Lazy tool discovery: `clean` and packaging an existing ISO must not
+    require zig/rustc/QEMU to be installed (v1.2.1)."""
+    global ZIG, QEMU, RUSTC
+    if ZIG is None:
+        ZIG = find_zig()
+    if RUSTC is None:
+        RUSTC = find_rustc()
+    if qemu and QEMU is None:
+        QEMU = find_qemu()
 
 # ---------- compile helpers ----------
 
@@ -129,7 +148,7 @@ USER_PROGRAMS = ['hello', 'spawner', 'fault_div', 'fault_segv', 'stackovf', 'fil
                  'wc', 'head', 'tail', 'which', 'find', 'cut',
                  # v1.2.0: threads & job control (SYS_CLONE/SETPGID/GETPGRP;
                  # threadmix is the gate F fork+thread page-conservation probe)
-                 'thread_hello', 'threadmix']
+                 'thread_hello', 'threadmix', 'smpvm']
 
 def run(cmd, **kw):
     printable = ' '.join(str(c) for c in cmd)
@@ -223,10 +242,9 @@ def build_ramfs_image(binaries):
     run([sys.executable, os.path.join(ROOT, 'tools', 'mkramfs.py'), out] + pairs)
     return out
 
-def build_fat_image(binaries):
-    """build the FAT32 boot disk holding /bin (v0.8.0) -- read and written
+def build_fat_image(binaries, out=INTERACTIVE_IMG):
+    """build a FAT32 boot disk holding /bin (v0.8.0) -- read and written
     by kernel/fs/fat32.c, so image and driver agree by construction"""
-    out = os.path.join(BUILD, 'novix-hd.img')
     pairs = ['/bin/%s=%s' % (os.path.basename(b), b) for b in binaries]
     run([sys.executable, os.path.join(ROOT, 'tools', 'mkfatimg.py'), out] + pairs)
     return out
@@ -280,7 +298,8 @@ def link_kernel(objs, archives):
         delta = actual
     sys.exit('kludge delta did not converge')
 
-def build_kernel():
+def build_kernel(disk_image=None, disk_mode='if-missing'):
+    ensure_tools()
     kdir = os.path.join(BUILD, 'obj')
     os.makedirs(kdir, exist_ok=True)
     objs = []
@@ -295,7 +314,10 @@ def build_kernel():
     ramfs_obj = os.path.join(kdir, 'ramfs_img_c.o')
     compile_file(ramfs_c, ramfs_obj)
     objs.append(ramfs_obj)
-    build_fat_image(binaries)               # v0.8.0: the FAT32 boot disk
+    # v1.2.1: the interactive disk is only rebuilt when missing/explicit;
+    # the test entry points pass their own throw-away image path instead.
+    if disk_image and (disk_mode == 'always' or not os.path.exists(disk_image)):
+        build_fat_image(binaries, disk_image)
     archive = build_paging_rs()
     return link_kernel(objs, [archive])
 
@@ -322,22 +344,50 @@ def parse_smp(argv):
         i += 1
     return smp, rest
 
+def interactive_disk_stale():
+    """True when the user-space sources are newer than the interactive disk
+    (its /bin is what would be out of date; built binaries are rewritten on
+    every build and are not a useful timestamp)."""
+    if not os.path.exists(INTERACTIVE_IMG):
+        return False
+    newest = 0.0
+    udir = os.path.join(ROOT, 'user')
+    if os.path.isdir(udir):
+        for name in os.listdir(udir):
+            p = os.path.join(udir, name)
+            if os.path.isfile(p) and os.path.splitext(name)[1] in ('.c', '.h', '.S'):
+                newest = max(newest, os.path.getmtime(p))
+    mk = os.path.join(ROOT, 'tools', 'mkfatimg.py')
+    if os.path.exists(mk):
+        newest = max(newest, os.path.getmtime(mk))
+    return newest > os.path.getmtime(INTERACTIVE_IMG)
+
 def cmd_build(argv=None):
-    build_kernel()                    # uniform (argv) command signature
+    build_kernel(INTERACTIVE_IMG, 'if-missing')
+    if os.path.exists(INTERACTIVE_IMG):
+        print(f'note: kept interactive disk {INTERACTIVE_IMG}')
+        print('note: `python build.py image` refreshes it (wipes accounts/files)')
     # v1.0.0: keep the syscall reference honest (ROADMAP acceptance #4)
     run([sys.executable, os.path.join(ROOT, 'tools', 'check_syscalls.py')])
 
-def qemu_cmd(smp=2, append='root=/dev/hd0'):
+def cmd_image(argv=None):
+    print(f'image: rebuilding {INTERACTIVE_IMG}')
+    print('image: all accounts and files on that disk will be lost')
+    build_kernel(INTERACTIVE_IMG, 'always')
+    run([sys.executable, os.path.join(ROOT, 'tools', 'check_syscalls.py')])
+
+def qemu_cmd(smp=2, append='root=/dev/hd0', image=INTERACTIVE_IMG):
     # sockets=N: one physical package per CPU. SeaBIOS writes the MP table
     # with one processor entry per package when HTT is on (default topology
     # underreports cores), so a plain "-smp 2" makes mp.c find a single cpu.
-    # v0.8.0: novix-hd.img on IDE primary master (ATA 0x1F0) is the FAT32
-    # root; -rtc base=localtime puts the host's local time in CMOS.
-    img = os.path.join(BUILD, 'novix-hd.img')
+    # v0.8.0: the FAT32 root sits on the IDE primary master (ATA 0x1F0);
+    # -rtc base=localtime puts the host's local time in CMOS.
+    # v1.2.1: `image` selects the throw-away test disk or the interactive one.
+    ensure_tools(qemu=True)
     cmd = [QEMU, '-kernel', os.path.join(BUILD, 'kernel.elf'), '-m', '128M',
            '-smp', f'{smp},sockets={smp},cores=1,threads=1',
            '-display', 'none', '-device', 'isa-debug-exit',
-           '-drive', f'file={img},format=raw,if=ide,index=0,media=disk',
+           '-drive', f'file={image},format=raw,if=ide,index=0,media=disk',
            '-rtc', 'base=localtime']
     if append:
         cmd += ['-append', append]
@@ -345,12 +395,16 @@ def qemu_cmd(smp=2, append='root=/dev/hd0'):
 
 def cmd_run(argv):
     smp, _ = parse_smp(argv)
-    build_kernel()
+    build_kernel(INTERACTIVE_IMG, 'if-missing')
+    if interactive_disk_stale():
+        print('warning: build/user is newer than the interactive disk;')
+        print('warning: run `python build.py image` to refresh /bin (wipes it)')
     print(f'booting with {smp} cpu(s) (gates C-J run in the init task, '
           f'then a fresh system runs first-boot registration -- you set '
           f'the root password and create your user; later boots ask you '
           f'to log in)...')
-    cmd = qemu_cmd(smp, 'root=/dev/hd0 interactive') + ['-serial', 'stdio']
+    cmd = qemu_cmd(smp, 'root=/dev/hd0 interactive',
+                   image=INTERACTIVE_IMG) + ['-serial', 'stdio']
     try:
         rc = subprocess.call(cmd)
     except KeyboardInterrupt:
@@ -358,28 +412,83 @@ def cmd_run(argv):
     # qemu exits (val<<1)|1: kernel writes 0 -> 1. Treat both 0 and 1 as clean.
     sys.exit(0 if rc in (0, 1) else rc)
 
-def cmd_test(argv):
-    smp, _ = parse_smp(argv)
-    build_kernel()
+def validate_kernel_serial(text, smp):
+    """v1.2.1: an exit code alone is not proof -- require the serial markers,
+    the zero-failure summary and the expected online CPU count."""
+    import re
+    if 'NOVIX-BOOT-OK' not in text or 'GATES-OK' not in text:
+        return False
+    if 'PANIC' in text or 'FAILED' in text:
+        return False
+    m = re.search(r'KTEST SUMMARY: (\d+)/(\d+) passed, (\d+) failed', text)
+    if not m or m.group(1) != m.group(2) or int(m.group(3)) != 0:
+        return False
+    m = re.search(r'boot: interrupts on \([^)]*?(\d+) cpu\(s\)', text)
+    if not m or int(m.group(1)) != smp:
+        return False
+    return True
+
+def run_kernel_test(smp):
+    build_kernel(TEST_IMG, 'always')
     serial_log = os.path.join(BUILD, 'serial.log')
-    cmd = qemu_cmd(smp) + ['-serial', 'file:' + serial_log, '-no-reboot']
-    print('$', ' '.join(cmd))
+    cmd = qemu_cmd(smp, image=TEST_IMG) + ['-serial', 'file:' + serial_log,
+                                           '-no-reboot']
     try:
-        r = subprocess.run(cmd, timeout=180)
-        rc = r.returncode
+        rc = subprocess.run(cmd, timeout=180).returncode
     except subprocess.TimeoutExpired:
         print('TIMEOUT: QEMU did not exit within 180s')
         rc = 99
-    print(f'qemu exit code: {rc}  (1 = gate ok, 5 = boot panic)')
+    text = ''
     if os.path.exists(serial_log):
-        print('---- serial output ----')
         with open(serial_log, 'r', errors='replace') as f:
-            print(f.read())
-    sys.exit(0 if rc == 1 else 1)
+            text = f.read()
+    return validate_kernel_serial(text, smp) and rc == 1, rc, text
 
-def cmd_clean():
+def cmd_test(argv):
+    smp, _ = parse_smp(argv)
+    ok, rc, text = run_kernel_test(smp)
+    print(f'kernel test smp={smp}: {"PASS" if ok else "FAIL"} (qemu exit {rc})')
+    if not ok:
+        print('---- serial tail (full log: build/serial.log) ----')
+        for line in text.splitlines()[-80:]:
+            print(line)
+    sys.exit(0 if ok else 1)
+
+def cmd_verify(argv=None):
+    """v1.2.1: one entry point for the full gate matrix; stops at the first
+    failing stage and returns non-zero."""
+    outcomes = []
+    for smp in (2, 1):
+        ok, rc, text = run_kernel_test(smp)
+        print(f'verify: kernel smp={smp}: '
+              f'{"PASS" if ok else "FAIL"} (qemu exit {rc})')
+        outcomes.append((f'kernel smp={smp}', ok))
+        if not ok:
+            for line in text.splitlines()[-60:]:
+                print(line)
+    print('verify: running the shell suite ...')
+    r = subprocess.run([sys.executable,
+                        os.path.join(ROOT, 'tools', 'test_shell.py')])
+    outcomes.append(('shell 3-session', r.returncode == 0))
+    print('---- verify summary ----')
+    for name, ok in outcomes:
+        print(f'  {name}: {"PASS" if ok else "FAIL"}')
+    sys.exit(0 if all(ok for _, ok in outcomes) else 1)
+
+def cmd_clean(argv=None):
+    # v1.2.1: `clean` removes build artifacts but never the interactive disk
+    # -- accounts and user files must survive a rebuild.
+    keep = os.path.join(ROOT, '.novix-hd.img.keep')
+    preserved = os.path.exists(INTERACTIVE_IMG)
+    if preserved:
+        if os.path.exists(keep):
+            os.remove(keep)
+        shutil.move(INTERACTIVE_IMG, keep)
     shutil.rmtree(BUILD, ignore_errors=True)
-    print('cleaned')
+    if preserved:
+        os.makedirs(BUILD, exist_ok=True)
+        shutil.move(keep, INTERACTIVE_IMG)
+    print('cleaned' + (' (interactive disk preserved)' if preserved else ''))
 
 def cmd_iso(rest):
     """v1.0.0: build novix.iso -- GRUB multiboot1 menu + the ELF kernel.
@@ -413,5 +522,9 @@ def cmd_iso(rest):
 if __name__ == '__main__':
     what = sys.argv[1] if len(sys.argv) > 1 else 'build'
     rest = sys.argv[2:]
-    {'build': cmd_build, 'run': cmd_run, 'test': cmd_test,
-     'clean': cmd_clean, 'iso': cmd_iso}[what](rest)
+    table = {'build': cmd_build, 'image': cmd_image, 'run': cmd_run,
+             'test': cmd_test, 'verify': cmd_verify, 'clean': cmd_clean,
+             'iso': cmd_iso}
+    if what not in table:
+        sys.exit('usage: build.py [build|image|run|test|verify|clean|iso] [-smp N]')
+    table[what](rest)

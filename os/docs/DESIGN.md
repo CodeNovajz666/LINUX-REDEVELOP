@@ -185,6 +185,8 @@ cs=0x1B|3/ss=0x23|3+用户栈。
   （on_cpu 所有权的推论），任务切换必重载 CR3 全量冲刷——改写
   **当前任务** PTE（COW/munmap/缺页）本地 invlpg 即够；唯 kswapd
   改写**他人** PTE 时广播 shootdown IPI（对端按 CR3 匹配）。
+  共享 mm（refs>1）的 COW 解析必须对同页广播 shootdown：兄弟线程
+  只读该页时不会写缺页，单靠本地 invlpg 会继续读旧帧。
   shootdown 请求进入 (pd, [lo,hi)) 环形队列（64 项）——
   munmap/brk 收缩整段一次广播，接收端宽范围（>32 页）直接全量
   冲刷，落后超过队列深度则重载 CR3；旧单槽邮箱会被新请求覆盖而
@@ -430,7 +432,7 @@ Novix 在"机制"意义上是真实 OS：真引导、真抢占、真跨特权级
 真多核。但与 Linux 等生产级 OS 相比仍有实质差距，如实列出
 （与当初"诚实移除假子系统"同一精神）：
 
-| 维度 | 真实 OS（以 Linux 为参照） | Novix 1.2.0 现状 |
+| 维度 | 真实 OS（以 Linux 为参照） | Novix 1.2.1 现状 |
 |---|---|---|
 | 进程创建 | fork()/exec()/COW、线程 | fork/exec/COW **与线程**已落地（v1.2.0：clone(CLONE_VM) 共享引用计数地址空间、每地址空间锁、ulib pthread 四件）；无 CLONE_FILES/SIGHAND 粒度共享 |
 | 文件系统 | VFS + 持久化文件系统 | VFS/ramfs/devfs/procfs/管道/FAT32 持久根（LFN）+ 权限位 + per-task cwd 已落地；rename/rmdir 已有（rmdir 限空目录）、无 fsck、权限不落盘 |

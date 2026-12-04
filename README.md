@@ -18,7 +18,7 @@ thing.
   /  |/ / __ `/ __ \/ /
  / /|  / /_/ / /_/ /  \
 /_/ |_/\__,_/\____/_/\_\
-Novix 1.2.0 -- a real OS, grown out of a kernel module
+Novix 1.2.1 -- a real OS, grown out of a kernel module
 ```
 
 ## What actually works
@@ -32,7 +32,7 @@ Novix 1.2.0 -- a real OS, grown out of a kernel module
 | Multitasking | ✅ | Preemptive on every core; one global runqueue under `sched_lock`; 5 policies (PRIORITY / RR / FCFS / EDF / RMS) switchable at runtime; aging anti-starvation; sleep/wait/zombie states |
 | User space | ✅ | ring3 ELF64 loader, per-process address spaces, `sbrk` heap + user-space malloc/free, `int 0x80` syscalls (52, incl. `dup2`/`getdents`/`unlink`/`datetime`/`rename`/`rmdir`/`setreuid`/`setregid`/`access`), NULL-terminated `argv`/`envp` vectors on the user stack (argc/envc derived by the kernel), `waitpid`/zombie reaping, orphan reparenting |
 | IPC & signals | ✅ | signals 1..31 (catch / block / sigreturn trampoline, SIGKILL unblockable), pipes (ring buffer + EOF/EPIPE), process groups + **Ctrl+C → SIGINT to the foreground job's group** (v1.2.0: osh jobs survive it, background and shell alike) |
-| File system | ✅ | VFS (inode/file/file_operations split), ramfs, devfs (`/dev/console`, `/dev/null`), read-only **procfs** at `/proc` (v1.1.8: `uptime`/`version`/`meminfo`/`cpuinfo`, regenerated per read), mount table (shadowing + readdir merge), **FAT32 persistent root** (LFN read+write) booted via `root=/dev/hd0`, per-task fd table + per-task cwd, initrd-packed `/bin` (52 programs) |
+| File system | ✅ | VFS (inode/file/file_operations split), ramfs, devfs (`/dev/console`, `/dev/null`), read-only **procfs** at `/proc` (v1.1.8: `uptime`/`version`/`meminfo`/`cpuinfo`, regenerated per read), mount table (shadowing + readdir merge), **FAT32 persistent root** (LFN read+write) booted via `root=/dev/hd0`, per-task fd table + per-task cwd, initrd-packed `/bin` (53 programs) |
 | Storage, drivers & clock (v0.8.0) | ✅ | ATA PIO disk (IDENTIFY, LBA28, MBR partitions, FLUSH CACHE), unified driver model (probe → init → `/dev` registry: console/null/zero/hd0), CMOS RTC wall clock + `date`; the power-cycle test re-mounts the disk in a fresh instance to prove data reached the platter |
 | Users & login (v0.9.0) | ✅ | (euid, egid, ruid, rgid) identity in the PCB (fork inherits, exec keeps, v1.1.7), POSIX owner/group/world permission checks in the VFS (root bypass, `access(2)` judges by the *real* ids), boot-time permission fixup for FAT32, SUID exec (`/bin/passwd` is the one SUID binary), the login chain init→getty→login→osh driven by `/etc/inittab` (respawn on logout), **PBKDF2-HMAC-SHA256** `/etc/passwd`+`/etc/shadow` password verification (v1.1.3; legacy hashes upgrade on the next successful login) with terminal echo off via TCGETS/TCSETS ioctl, `id`/`whoami`/`who`/`passwd`/`useradd` commands; password changes survive poweroff on the FAT32 disk |
 | Out-of-box registration (v1.0.0) | ✅ | the disk image ships **zero accounts**; getty detects the empty `/etc/passwd` and runs the two-step wizard instead of login — set the root password, then create the first user (uid ≥ 100, empty name = root-only system). Credentials are created by the first person to boot the machine, survive poweroff on the FAT32 disk, and the wizard never runs again |
@@ -51,7 +51,7 @@ Novix 1.2.0 -- a real OS, grown out of a kernel module
 | Threads & job control (v1.2.0) | ✅ | `clone(2)` with `CLONE_VM` — threads share one reference-counted (mm, page_dir) pair, each with its own kernel stack; a per-mm lock makes shared-CR3 faults/sbrk/kswapd safe on SMP; minimal **pthread** in ulib (`create`/`join`/`exit`/`mutex`, `/bin/thread_hello` shows two threads on two cpus at once); `setpgid`/`getpgrp` (51/52); osh jobs each run in one process group and the console foreground group (ioctl `TCSETPGRP`) is what Ctrl-C SIGINTs — foreground job dies (status 130), background jobs and the prompt survive |
 | Kernel fast paths (v1.2.0 perf round) | ✅ | word-wide `memcpy`/`memset`/`memmove` (`rep movsq`/`stosq`), `rep insw`/`outsw` ATA PIO, single-pass directory enumeration (`vfs_dir_foreach` — a listing used to cost one full directory re-scan per entry, O(entries²) on FAT), FAT32 O(1) appends via a chain-tail cache plus whole-cluster I/O straight to the caller buffer (no bounce copy, no read-modify-write for full clusters), one CR3 reload per `fork` instead of per-page `invlpg`, a ranged TLB-shootdown mailbox (one broadcast per region, full flush when wide), O(1) `pmm` bit-scan + heap free counter, and a one-pass exit teardown that frees swap slots inside the page-table walk |
 | init & userspace infra (v1.0.0) | ✅ | `/bin/init` reads `/etc/init` (one-shot lines + one supervised `respawn` service, SysV rule), `/etc/motd` after login, `echo`/`grep` in /bin; ISO build target (`build.py iso`, grub multiboot menu, host-tool gated); docs set: `docs/syscall.md` (52 entries, CI-checked against the header), `docs/driver-writer-guide.md`, `docs/DESIGN.en.md` |
-| Testing | ✅ | 52/52 kernel self-tests (run on 2 CPUs **and** re-run on 1 CPU for regression) + 126/126 automated shell checks over three live sessions: kernel-shell regression, first-boot registration + login/scripting/toolbox smoke test, persistence of the registered accounts across poweroff |
+| Testing | ✅ | 53 kernel self-tests on 2 CPUs, 52 on 1 CPU (the shared-address-space test requires two online cores) + 126/126 automated shell checks over three live sessions: kernel-shell regression, first-boot registration + login/scripting/toolbox smoke test, persistence of the registered accounts across poweroff |
 
 Tests verify observable behavior, not print statements: scheduling
 *order* under four policies, cross-CPU execution proofs (six threads
@@ -74,14 +74,20 @@ tools under `tools/`.
 ```bash
 cd os
 
-python build.py              # build kernel + user programs + 64 MiB FAT32 disk image
-python build.py test         # headless self-test: 52 tests, 2 CPUs, exit 1 on pass
-python build.py test -smp 1  # single-CPU regression run
+python build.py              # build kernel + user programs (keeps the interactive disk)
+python build.py image        # rebuild the interactive FAT32 disk too (wipes accounts)
+python build.py test         # headless self-test: 53 tests, 2 CPUs; serial markers checked
+python build.py test -smp 1  # single-CPU regression run (52 tests)
+python build.py verify       # full matrix: 2-CPU, 1-CPU and the 126-check shell suite
 python build.py run          # interactive: boot into the login world (getty)
 python tools/test_shell.py   # 126 automated checks over three live serial sessions
                              # (NOVIX_QEMU_TRACE=1 also keeps a QEMU instruction trace)
 python build.py iso          # novix.iso via grub-mkrescue (needs grub-pc-bin + xorriso)
 ```
+
+`build.py test` and `tools/test_shell.py` use their own throw-away disks
+(`build/test-hd.img`, `build/shell-hd.img`); only `python build.py image`
+rewrites the interactive `build/novix-hd.img`.
 
 The image ships **no accounts**. The first boot drops into a two-step
 registration wizard: set the root password, then create your user
@@ -109,22 +115,22 @@ Retype new password:
 register: account 'ktest' created (uid 100, home /home/ktest)
 
 Registration complete. Please log in.
-Novix 1.2.0 (tty1) -- authorized users only
+Novix 1.2.1 (tty1) -- authorized users only
 
 login: ktest
 Password:
-Novix 1.2.0 -- a real OS, grown out of a kernel module
+Novix 1.2.1 -- a real OS, grown out of a kernel module
 osh: pipelines a|b, redirects a>b a>>b a<b, jobs a&, $VAR $?
 ktest@novix:/home/ktest$ id
 uid=100(ktest) gid=100(ktest)
 ktest@novix:/home/ktest$ cat /etc/motd | grep Novix > /tmp/x
 ktest@novix:/home/ktest$ cat /tmp/x
-Novix 1.2.0 -- a real OS, grown out of a kernel module
+Novix 1.2.1 -- a real OS, grown out of a kernel module
 ktest@novix:/home/ktest$ hello &
 [1] pid 12
 ktest@novix:/home/ktest$ wait
 ktest@novix:/home/ktest$ logout
-Novix 1.2.0 (tty1) -- authorized users only
+Novix 1.2.1 (tty1) -- authorized users only
 login:
 ```
 
@@ -151,7 +157,7 @@ os/                     ← the real OS (Novix)
 │                       rmdir, date, sleep, uname, clear, env) and the text
 │                       toolbox (wc, head, tail, which, find, cut), plus the
 │                       scripting tools (echo, grep, init, iotest) and the
-│                       thread demo (thread_hello, threadmix)
+│                       thread programs (thread_hello, threadmix, smpvm)
 ├── tools/              build helpers: ramfs image packer, FAT32 image
 │                       maker, shell test driver, syscall-doc checker,
 │                       ELF/symbol inspectors
@@ -235,7 +241,7 @@ production OS such as Linux, substantial gaps remain. They are listed
 here honestly (the same spirit that removed the original module's fake
 subsystems rather than keeping them):
 
-| Area | Real OS (e.g. Linux) | Novix 1.2.0 today |
+| Area | Real OS (e.g. Linux) | Novix 1.2.1 today |
 |---|---|---|
 | Process creation | `fork()`/`exec()`/COW, threads | fork/exec/COW **and threads** (v1.2.0: `clone(CLONE_VM)` with a reference-counted shared address space, per-mm fault/brk locking, ulib pthread create/join/mutex/exit) — no CLONE_FILES/CLONE_SIGHAND granular sharing |
 | File system | VFS + persistent file systems (ext4, FAT…) | VFS/ramfs/devfs/**procfs** + **FAT32 persistent root** (LFN, power-cycle tested); `rename(2)`/`rmdir(2)` done (empty-directory rmdir only), no `mkdir -p`-style recursive helpers, no fsck; permission bits enforced (owner/group/world + root bypass) but only fixable at boot (FAT stores no Unix bits) |

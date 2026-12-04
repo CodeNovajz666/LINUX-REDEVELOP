@@ -1,4 +1,4 @@
-# Novix 系统调用参考（v1.2.0）
+# Novix 系统调用参考（v1.2.1）
 
 对标原内核模块的 `docs/api.md`。编号在 `kernel/include/syscall.h`
 定义、`kernel/syscall.c syscall_dispatch` 分发、`user/ulib.c` 封装。

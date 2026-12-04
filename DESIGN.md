@@ -177,6 +177,7 @@ v1.1.7：新增 47-49 号 setreuid/setregid/access；uid/gid 自此是
 | v1.1.7 | 50（uid 套件增 euid_boundary：SUID 抬 effective、real 不变） | 119（检查项不变，uidtest/euidtest 语义更新） |
 | v1.1.8 | 51（fs 套件增 procfs：uptime 单调、写路被拒、readdir 列文件） | 122（cat /proc/{uptime,version,meminfo,cpuinfo}） |
 | v1.2.0 | 52（vm 套件增 thread_fork_mixed：fork+线程混合后页计数守恒，gate F 扩展） | 126（thread_hello 跨核证据 + Ctrl-C 前台杀/后台存/rc=130） |
+| v1.2.1 | 53（SMP 增 smp_shared_mm：共享 mm 的 COW 兄弟可见性；smp=1 为 52） | 126（无新增；磁盘隔离 + 串口标记校验） |
 
 `python build.py test`（自测）与 `python tools/test_shell.py`
 （串口自动化）双双全绿是收版的硬门槛；页账目零回退由 gate C/D/E
@@ -378,6 +379,8 @@ mm.lock 串行。**TLB 语义**：共享 CR3 使"受害者不在 CPU ⟹ 页目�
 无人加载"的旧前提失效——kswapd 换出用 `mm_executing_elsewhere`
 整段跳过有兄弟在跑的地址空间（恢复完全可靠性）；COW 解析后的兄弟
 旧只读 TLB 项在 isr.c 以"PTE 已 present+rw 则 invlpg 重试"吸收；
+共享 mm（refs>1）的 COW 解析还会对同一页广播 shootdown——兄弟线程
+只读该页时不会触发写缺页，只做本地 invlpg 会让它继续读旧帧；
 munmap/brk 收缩走 shootdown 环形队列（整段**一次范围广播**，64 项；
 接收端宽范围直接全量冲刷，落后超过队列深度则重载 CR3），
 新请求不会再覆盖尚未处理的旧范围；从 PTE 改写至 IPI 送达之间仍有

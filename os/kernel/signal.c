@@ -27,11 +27,17 @@ static void signal_fail_delivery(struct task *t, int sig) {
 static int signal_prefault_frame(struct task *t, uint64_t va, uint64_t len) {
     uint64_t first = va & ~(uint64_t)(PAGE_SIZE - 1);
     uint64_t last = (va + len - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+    bool shared = t->mm && t->mm->refs > 1;
     for (uint64_t p = first; p <= last; p += PAGE_SIZE) {
         uint64_t pte = paging_pte_read(t->page_dir, p);
         if (pte & PTE_P) {
-            if ((pte & PTE_COW) && paging_cow_fault(t->page_dir, p) != 0)
-                return -1;
+            if (pte & PTE_COW) {
+                if (paging_cow_fault(t->page_dir, p) != 0)
+                    return -1;
+                /* sibling readers must not keep the old frame cached */
+                if (shared)
+                    smp_tlb_shootdown(t->page_dir, p);
+            }
         } else if (mm_fault(t, p, 1) != 0) {
             return -1;
         }

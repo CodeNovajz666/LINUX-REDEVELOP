@@ -132,6 +132,7 @@ uint64_t isr_handler(struct pt_regs *r) {
                 irq_flags_t mf;
                 spin_lock_irqsave(&cur->mm->lock, &mf);
                 int rc = paging_cow_fault(cur->page_dir, cr2);
+                bool shared = cur->mm->refs > 1;
                 bool stale_retry = false;
                 if (rc != 0) {
                     /* a sibling resolved this COW page a moment ago: our TLB
@@ -148,6 +149,13 @@ uint64_t isr_handler(struct pt_regs *r) {
                 if (rc == 0) {
                     __asm__ volatile("invlpg (%0)" :: "r"(cr2) : "memory");
                     if (!stale_retry) g_mmstat.fault_cow++;
+                    /* A sibling thread may only *read* the COW page; a stale
+                     * read-only TLB entry would keep serving the old frame,
+                     * so the break must be broadcast to every CPU sharing
+                     * this CR3 (the local invlpg alone is not enough). */
+                    if (shared)
+                        smp_tlb_shootdown(cur->page_dir,
+                                          cr2 & ~(uint64_t)(PAGE_SIZE - 1));
                     goto done;                              /* resolved: resume */
                 }
             }

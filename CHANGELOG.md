@@ -3,6 +3,37 @@
 版本号约定见 ROADMAP.md：次版本号递增 = 交付一个完整子系统；
 修订号递增 = 稳定性/小改进。
 
+## v1.2.1 —— 维护基线：磁盘隔离、门禁可信度与安全修复（2026-12-03）
+
+修订版，不新增功能；目标是让发布测试可重复、交互数据不被测试覆盖。
+
+**磁盘隔离**
+- `build.py`：`build`/`run` 保留 `build/novix-hd.img`（仅在缺失时创建），
+  新增 `image` 子命令显式重建（清空账户/文件并打印警告）；`test` 使用
+  独立的 `build/test-hd.img`，每次重建。
+- `tools/test_shell.py`：改用 `build/shell-hd.img`，三次会话复用，
+  不再覆盖交互盘。
+
+**门禁可信度**
+- `build.py test` 不再只看 QEMU 退出码：校验 `NOVIX-BOOT-OK`、
+  `GATES-OK`、`KTEST SUMMARY: N/N passed, 0 failed` 和在线 CPU 数；
+  失败时打印串口尾部。
+- 新增 `build.py verify`：串行跑双核、单核、shell 三套门禁，任一失败
+  返回非零。
+- `clean` 不再被工具探测和参数签名阻断（惰性发现 zig/rustc/QEMU）。
+
+**安全与正确性**
+- `sigreturn` 帧校验：拒绝伪造的内核段选择子/非用户 rip/rsp，清理
+  IOPL/NT/VM/RF/TF，堵住 ring3→ring0 提权。
+- 信号帧写入前预解 COW/swap/需求页，避免在中断/调度路径中递归缺页。
+- TLB shootdown 改为 64 项环形队列，消除单槽邮箱被新请求覆盖的范围
+  丢失；共享 mm 的 COW 解析广播同页失效，兄弟线程不再读到旧帧
+  （新增 `smp_shared_mm` 门，双核 53/53）。
+- #DF 使用 IST1 独立栈；setuid/setgid 不再 16 位截断；ATA 扇区数校验；
+  osh 子进程关闭继承 fd。
+
+**测试账目**：双核 53、单核 52、shell 126。
+
 ## v1.2.0 —— 线程与作业控制：clone、pthread、进程组、Ctrl-C（2026-10-28）
 
 ROADMAP 1.2.0 兑现：轻量执行流 + 前台作业语义。线程在这里是"共享
