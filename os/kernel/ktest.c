@@ -18,6 +18,7 @@
 #include "fat32.h"
 #include "rtc.h"
 #include "sha256.h"
+#include "net.h"
 #include "lib.h"
 
 /*
@@ -1544,5 +1545,118 @@ static const struct ktest_case shell_cases[] = {
 
 int ktest_run_shell(void) {
     run_cases("osh", shell_cases, sizeof(shell_cases) / sizeof(shell_cases[0]));
+    return failed;
+}
+
+/* ---------------- v1.3.0: network (e1000 + UDP + ping) ----------------
+ *
+ * The kernel-side stack is tested where it is deterministic: the checksum,
+ * UDP loopback (works without a NIC), and the socket/bind/sendto/recvfrom
+ * fd path. The hardware half is conditional -- a NIC-less boot SKIPS those
+ * cases with a printed note instead of failing, which is exactly the
+ * "network is optional" contract. Ping-to-gateway is the real ask of the
+ * roadmap acceptance: QEMU's user-net answers ARP/ICMP on 10.0.2.2. */
+
+static void test_net_checksum(void) {
+    static const uint8_t iphdr[20] = {
+        0x45, 0x00, 0x00, 0x3C, 0x12, 0x34, 0x40, 0x00,
+        0x40, 0x06, 0x00, 0x00, 0x0A, 0x00, 0x02, 0x0F,
+        0x0A, 0x00, 0x02, 0x02,
+    };
+    /* the one's-complement sum of this header is 0x1078; once written
+     * into the checksum field the whole header must sum to zero */
+    KT_ASSERT(net_checksum(iphdr, (int)sizeof(iphdr)) == 0x1078);
+    uint8_t filled[20];
+    memcpy(filled, iphdr, sizeof(filled));
+    filled[10] = 0x10;
+    filled[11] = 0x78;
+    KT_ASSERT(net_checksum(filled, (int)sizeof(filled)) == 0);
+}
+
+static void test_net_udp_loopback(void) {
+    KT_ASSERT(net_selftest_udp() == 0);
+}
+
+/* the whole fd path: socket(2) -> bind -> sendto -> recvfrom -> close(2) */
+static void test_net_socket_fd(void) {
+    int fd = (int)net_sys_socket(2, 2, 0);      /* AF_INET, SOCK_DGRAM */
+    KT_ASSERT(fd >= 0);
+    KT_ASSERT(net_sys_bind(fd, 7010) == 0);
+
+    struct { uint32_t ip; uint16_t port; uint16_t pad; } dst;
+    dst.ip = net_ip();                          /* loopback: our own address */
+    dst.port = 7010;
+    dst.pad = 0;
+    KT_ASSERT(net_sys_sendto(fd, "ktest-udp", 9,
+                             (uint64_t)(uintptr_t)&dst, 8) == 9);
+
+    char buf[32];
+    struct { uint32_t ip; uint16_t port; uint16_t pad; } src;
+    int n = (int)net_sys_recvfrom(fd, buf, sizeof(buf),
+                                  (uint64_t)(uintptr_t)&src, 8);
+    KT_ASSERT(n == 9);
+    KT_ASSERT(memcmp(buf, "ktest-udp", 9) == 0);
+    KT_ASSERT(src.ip == net_ip());
+    KT_ASSERT(src.port == 7010);
+
+    fd_close(fd);
+    /* the slot is back: the same port binds again */
+    int fd2 = (int)net_sys_socket(2, 2, 0);
+    KT_ASSERT(fd2 >= 0);
+    KT_ASSERT(net_sys_bind(fd2, 7010) == 0);
+    fd_close(fd2);
+}
+
+static void test_net_link(void) {
+    if (!net_present()) {
+        kprintf("  (no NIC -- link/MAC skipped)\n");
+        return;
+    }
+    KT_ASSERT(net_link_up());
+    const uint8_t *mac = net_mac();
+    KT_ASSERT(mac != NULL);
+    bool zero = true, ff = true;
+    for (int i = 0; i < 6; i++) {
+        if (mac[i]) zero = false;
+        if (mac[i] != 0xFF) ff = false;
+    }
+    KT_ASSERT(!zero && !ff);
+}
+
+static void test_net_arp(void) {
+    if (!net_present()) {
+        kprintf("  (no NIC -- ARP skipped)\n");
+        return;
+    }
+    KT_ASSERT(net_selftest_arp() == 0);
+}
+
+static void test_net_icmp_self(void) {
+    KT_ASSERT(net_sys_ping(net_ip(), 500) >= 0);
+}
+
+static void test_net_icmp_gateway(void) {
+    if (!net_present()) {
+        kprintf("  (no NIC -- gateway ICMP skipped)\n");
+        return;
+    }
+    long rtt = net_sys_ping(NET_DEFAULT_GW, 1500);
+    if (rtt < 0)
+        kprintf("  (gateway did not answer ICMP -- host user-net?)\n");
+    KT_ASSERT(rtt >= 0);
+}
+
+static const struct ktest_case net_cases[] = {
+    { "checksum",       test_net_checksum },
+    { "udp_loopback",   test_net_udp_loopback },
+    { "socket_fd",      test_net_socket_fd },
+    { "e1000_link",     test_net_link },
+    { "arp_gateway",    test_net_arp },
+    { "icmp_self",      test_net_icmp_self },
+    { "icmp_gateway",   test_net_icmp_gateway },
+};
+
+int ktest_run_net(void) {
+    run_cases("net", net_cases, sizeof(net_cases) / sizeof(net_cases[0]));
     return failed;
 }

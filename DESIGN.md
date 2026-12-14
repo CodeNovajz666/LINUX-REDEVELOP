@@ -42,6 +42,10 @@ v0.3.0 移植定基，v0.5.0 随 sbrk 固化，v0.6.0 mmap 区启用。**写死�
   线程水位触发，时钟算法（PTE_A 二次机会）。干净 FILE 页直接
   抛弃（inode 即本体）；匿名页与**脏** FILE 页（私有修改，绝不
   回写 ELF 文件）换出到槽；COW 共享页跳过。
+- 设备 MMIO（v0.7.0 APIC、v1.3.0 e1000 BAR）落在
+  `[0xC000_0000, 0x1_0000_0000)` 的 supervisor 2 MiB 恒等映射里：
+  boot.S 建表、共享进每个用户页目录，ring3 无 USER 位碰不到。
+  用户地址空间分区表（本节）不因网络而变。
 
 ## 2. 信号编号表（1..31，Linux 兼容子集）
 
@@ -129,9 +133,20 @@ v0.3.0 移植定基，v0.5.0 随 sbrk 固化，v0.6.0 mmap 区启用。**写死�
 | 47 | setreuid | ruid, euid | 0（v1.1.7：root 任意；凡人只许在 (ruid, euid) 现有对之间互换，−1 表示不动） |
 | 48 | setregid | rgid, egid | 0（v1.1.7：同上，gid 版） |
 | 49 | access | path, mode | 0（v1.1.7：按 **real** uid/gid 判 R/W/X，SUID 程序问"真实的我能不能"） |
+| 50 | clone | flags, usp | tid（v1.2.0：仅 CLONE_VM；子帧 rax=0） |
+| 51 | setpgid | pid(0=自身), pgid(0=自立组) | 0（v1.2.0） |
+| 52 | getpgrp | — | pgid（v1.2.0） |
+| 53 | socket | domain, type, proto | fd（v1.3.0：仅 AF_INET/SOCK_DGRAM/0；socket 是普通 fd） |
+| 54 | bind | fd, port | 0（v1.3.0：端口冲突 −1；未 bind 的首次 sendto 自动取临时端口） |
+| 55 | sendto | fd, buf, len, **r10**=sockaddr*, **r8**=8 | 字节数（v1.3.0：ARP 未解析 −2，ulib 重试；本机地址直接回环） |
+| 56 | recvfrom | fd, buf, len, **r10**=sockaddr*, **r8**=8 | 字节数（v1.3.0：队列空 −2，ulib 循环＝阻塞读） |
+| 57 | ping | ip, timeout_ms | rtt ms（v1.3.0：本机/127.0.0.1 直接回环；ARP 未解析 −2；超时/无网卡 −1） |
 
-约定：错误统一 −1（sign-extend）；pipe 的"请稍后重试"是 −2
-（`EAGAIN_RETRY`，仅 pipe 返回，ulib 包装成阻塞语义）。
+约定：错误统一 −1（sign-extend）；pipe 与 UDP socket 的"请稍后重试"
+是 −2（`EAGAIN_RETRY`，ulib 包装成阻塞语义）。v1.3.0 起两个五参数
+调用（sendto/recvfrom）的第四、五参数走 r10/r8——`int 0x80` 会破坏
+rcx，System V 的第四参数寄存器不能直接用；入口已把 r8/r9/r10 存入
+pt_regs。
 v0.9.0：SYS_SPAWN/SYS_EXEC 扩参——rsi = char\*\* argv、
 rdx = argc，ELF 加载器把 argv 数组压上用户栈（`main(argc, argv)`）；
 exec 同名不换 uid/gid/cwd（POSIX），SUID 例外见 §6.2。
@@ -153,6 +168,10 @@ NULL 结尾向量——rsi = char\*\* argv、EXEC 的 rdx = char\*\* envp
 新栈布局 `[argc][argv][envp][strings]`，crt0 发布 `environ`。
 v1.1.7：新增 47-49 号 setreuid/setregid/access；uid/gid 自此是
 (ruid, euid)/(rgid, egid) 四元组，SUID exec 只抬 effective，real 留调用者。
+v1.2.0：新增 50-52 号 clone/setpgid/getpgrp——线程是共享 mm 的任务。
+v1.3.0：新增 53-57 号 socket/bind/sendto/recvfrom/ping。socket 走
+`struct file` + `struct inode`（i_priv 指向内核 socket），因此 close(2)、
+dup2、fork 继承全部自动生效；网络契约见 §8。
 
 ## 4. 版本测试账目
 
@@ -178,6 +197,7 @@ v1.1.7：新增 47-49 号 setreuid/setregid/access；uid/gid 自此是
 | v1.1.8 | 51（fs 套件增 procfs：uptime 单调、写路被拒、readdir 列文件） | 122（cat /proc/{uptime,version,meminfo,cpuinfo}） |
 | v1.2.0 | 52（vm 套件增 thread_fork_mixed：fork+线程混合后页计数守恒，gate F 扩展） | 126（thread_hello 跨核证据 + Ctrl-C 前台杀/后台存/rc=130） |
 | v1.2.1 | 53（SMP 增 smp_shared_mm：共享 mm 的 COW 兄弟可见性；smp=1 为 52） | 126（无新增；磁盘隔离 + 串口标记校验） |
+| v1.3.0 | 60（gate K 网络 7 项：校验和/UDP 回环/socket fd/e1000/ARP/本机 ICMP/网关 ICMP；双核、单核、无网卡三跑均 60） | 131（nc 回环 + ping 网关回包/统计 + Ctrl-C 打断 ping + jobs pid 回归） |
 
 `python build.py test`（自测）与 `python tools/test_shell.py`
 （串口自动化）双双全绿是收版的硬门槛；页账目零回退由 gate C/D/E
@@ -241,18 +261,27 @@ sched_lock  >  fs_lock / pipe locks  >  pmm_lock / heap_lock  >  console_lock
 - 持锁禁区：阻塞/睡眠、kmalloc 可能拿 heap_lock（注意次序）、
   kprintf 会拿 console_lock（叶子上可用，别的锁内慎用）。
 
-### 5.4 页目录单加载不变量（TLB 语义）
+### 5.4 页目录共享与 TLB 失效不变量（v1.2.0 线程后修订）
 
-- 一个**用户**页目录至多同时加载在一个 CPU 上（on_cpu 所有权
-  的推论）；任务切换必重载 CR3 = 非 global 项全量冲刷。
-- 因此改写**当前任务** PTE 的路径（COW 恢复 RW、munmap、缺页
-  补映射）本地 `invlpg` 即够，无需广播。
-- 唯一例外：kswapd 改写**非当前运行任务**的 PTE（swap 换出/
-  抛弃）→ `smp_tlb_shootdown()` 广播 IPI，对端按 CR3 匹配后
-  invlpg。邮箱是 (pd, [lo, hi)) 区间（v1.2.0 优化轮起）：
-  munmap/brk 收缩整段只广播**一次**（原先每页一次），接收端对
-  宽范围（>32 页）直接重载 CR3 全量冲刷代替逐条 invlpg。新增
-  "改他人页表"的路径（0.8.0 页缓存回写要注意）必须同样广播。
+- 一个**任务**至多在一个 CPU 上运行（on_cpu 所有权），但一个
+  **用户页目录**可以同时加载在多个 CPU 上：`CLONE_VM` 线程共享
+  (mm, page_dir)，各自拥有内核栈和 on_cpu 归属。任务切换必重载
+  CR3 = 非 global 项全量冲刷，但不能据此认为"同一页目录只有一核
+  在用"。
+- 改写 PTE 时按 mm 的共享情况决定失效范围：
+  - `refs == 1`（普通进程，或 fork 后各自的 mm）：本 CPU `invlpg`
+    即可；
+  - `refs > 1`（线程组）：COW 恢复 RW、munmap、brk 收缩等路径必须
+    `smp_tlb_shootdown()` 广播同页/同段。只做本地 invlpg 会让兄弟
+    线程的只读 TLB 项继续读旧帧——v1.2.1 的 `smp_shared_mm` 门禁
+    就是这一条的反例；
+  - kswapd 改写**非当前运行任务**的 PTE（swap 换出/抛弃）同样广播，
+    对端按 CR3 匹配后 invlpg。
+- shootdown 请求进入 (pd, [lo, hi)) 环形队列（64 项，v1.2.1 起）：
+  munmap/brk 收缩整段只广播**一次**，接收端对宽范围（>32 页）直接
+  重载 CR3 全量冲刷；落后超过队列深度也重载。原单槽邮箱会被新请求
+  覆盖而丢失未处理范围，环形队列消除了这一竞态。新增"改他人页表"
+  的路径（0.8.0 页缓存回写要注意）必须同样广播。
 - 内核低区共享映射（2MiB 大页）对所有核一致且 boot 后不变；
   LAPIC/IOAPIC 的 MMIO 映射同理。
 
@@ -367,6 +396,14 @@ sched_lock  >  fs_lock / pipe locks  >  pmm_lock / heap_lock  >  console_lock
   标记会让销毁二次释放已易主的槽。
 - exec 在 `refs > 1` 的 mm 上**拒绝**（-1）：POSIX 语义是杀掉兄弟
   线程，教学内核选择不实现线程组终结，宁拒绝不吊 CR3。
+- **销毁顺序契约（2026-12-14 定）**：页目录的最后一帧释放前，调用者
+  必须保证该目录不是当前 CPU 的活 CR3——执行中的内核栈/代码/IDT 都
+  靠它的内核低区映射。`task_exec` 的顺序因此是“装新 CR3 →
+  `mm_release_pd(old_mm, old_pd)`”；反过来写会在释放帧被另一 CPU
+  复用清零的瞬间把内核自己的映射抽走（ring0 #PF → #DF → 三重故障，
+  2026-12-14 实测复现）。reap 路径安全的前提是 `task_executing_anywhere`
+  已确认僵尸不在任何 CPU 上。`paging_destroy_user_dir` 自带 fail-fast
+  自检：销毁活 CR3 立即 panic，把未来的顺序回归挡在确定性报错上。
 - 信号处理表是 clone 时刻**快照**（fork 规则）；POSIX 的进程级共享
   sighand 未做——clone 后装的 handler 兄弟看不见（记档偏差）。
 
@@ -420,3 +457,51 @@ pmm/heap > console`，无反例（kswapd 与 task_fork 从 sched_lock
   共享；join = waitpid（无线程组、无 detached）；线程栈 ummap 后
   不随 join 释放（随进程 mm 回收）；fd 表是每线程一份的描述共享
   （close 不跨线程传播）；`exec` 在共享 mm 上拒绝而非终结线程组。
+
+## 8. 网络契约（v1.3.0 定基）
+
+### 8.1 设备、DMA 与轮询
+
+- 探测：PCI CF8/CFC 扫描 `8086:100E`，BAR0 为 MMIO。boot.S 的
+  [3 GiB, 4 GiB) 恒等映射已覆盖该区间（APIC 同区），不需要新的
+  映射接口；叶项保持 supervisor-only，ring3 碰不到网络 MMIO。
+- DMA：TX/RX 描述符环与缓冲区来自内核堆；内核堆与 PMM 帧恒等
+  映射，所以 kmalloc 地址**就是**物理地址——这是描述符能直接写
+  地址的前提（v1.3.0 不在高半区）。
+- 收包由 `netd` 内核线程每 tick 轮询，**不在中断上下文**；`net_lock`
+  是叶锁，不跨 `task_sleep_until`/`task_wake`（收集 waiter、放锁、
+  再唤醒，与 pipe 同一纪律）。RX 中断与 NAPI 下半部留 v1.4。
+
+### 8.2 地址与回环
+
+- 静态地址 10.0.2.15/24、网关 10.0.2.2（QEMU user-net 的固定约定），
+  不做 DHCP/DNS。
+- UDP 目标是本机地址或 127.0.0.1 时直接投递到本机 socket 队列，
+  不经过 e1000；对这两个地址的 ping 直接返回 0 ms。因此**无网卡
+  时回环语义仍成立**（gate K 在 `-nonet` 下依旧跑回环与自 ping）。
+
+### 8.3 socket 与 fd
+
+- socket 是 `struct file`（`f_op = sock_fops`，`inode->i_priv` 指向
+  `struct nsock`）：close(2)/dup2/fork 继承沿既有 fd 机制，没有
+  第二套生命周期规则。
+- 最多 8 个 socket；每个 4 条 512 字节接收队列，队列满丢最旧一条。
+- 未 bind 的首次 sendto 自动取 49152+ 临时端口；bind 端口冲突 -1。
+
+### 8.4 重试协议
+
+- ARP 未解析：sendto/ping 返回 -2（与 pipe 的 `EAGAIN_RETRY` 同值），
+  ulib 以 `usleep` 重试；接收队列空同样返回 -2，`urecvfrom` 的循环
+  就是阻塞读。用户侧因此看到普通的阻塞语义，ABI 不引入 errno。
+- 内核侧调用者（ktest、netd、内核里的 ping 等待循环）在
+  `task_sleep_until` 之后必须显式 `kyield()`——内核线程没有 syscall
+  返回路径这个天然调度点。这是 v1.3.0 实测踩到的坑（netd 曾因此
+  在 tick 之间自旋，round_robin 门禁被拖死）。
+
+### 8.5 教学边界（如实记档）
+
+- 无分片/重组、无 IP 选项；UDP 发送校验和置 0、接收不校验；
+- 无 TCP、无 DHCP/DNS、无 SO_REUSEADDR、无 select/poll；
+- ICMP 只做 echo；ping 的 id/seq 是全局单发状态，并发 ping 不支持；
+- 无网卡：`net_init` 打印 `network disabled`，gate K 的 e1000/ARP/
+  网关 ICMP 项打印 skipped，内核照常启动。

@@ -1,7 +1,7 @@
-# Novix Design Document (English edition, v1.2.0)
+# Novix Design Document (English edition, v1.3.0)
 
 The Chinese original (`docs/DESIGN.md`) is authoritative; this edition
-mirrors its structure for the v1.2.0 milestone. Where the two disagree,
+mirrors its structure for the v1.3.0 milestone. Where the two disagree,
 the code and the Chinese text win.
 
 ## 1. Goals and non-goals
@@ -18,9 +18,11 @@ you to *create* your credentials (root password, then your user)
 instead of demanding ones you never chose. The v1.1.x series then closed
 the honesty gaps one by one: line editing, rename/rmdir, PBKDF2,
 a guarded stack, environment variables, a text toolbox, a full
-(euid, egid, ruid, rgid) identity split, and a real `/proc`.
+(euid, egid, ruid, rgid) identity split, and a real `/proc`. v1.3.0
+opens the network chapter: a PCI-scanned e1000 with DMA rings,
+ARP/IPv4/ICMP/UDP, UDP sockets on the fd table, `ping` and `nc`.
 
-Non-goals (kept honest, see §6): no network, no file-backed
+Non-goals (kept honest, see §5): no TCP yet (v1.4), no file-backed
 writeback mmap, no fsck, single tty.
 
 ## 2. Architecture
@@ -43,27 +45,33 @@ QEMU (x86_64, -smp 2, -m 128M, IDE disk + RTC localtime)
       │   procfs.c (read-only synthetic /proc, v1.1.8), pipe.c
       ├─ drivers/: driver.c (probe→init→/dev registry), ata.c (PIO LBA28,
       │   MBR, FLUSH), rtc.c (CMOS wall clock)
+      ├─ net/net.c: PCI CF8/CFC scan → e1000 (MMIO + DMA TX/RX rings),
+      │   ARP/IPv4/ICMP/UDP, UDP sockets on the fd table, netd poller
       ├─ task.c: PCB, fork(COW), exec(argv/envp), waitpid, zombie reaping
       ├─ sched.c: one global runqueue, on_cpu ownership protocol,
       │   PRIORITY/RR/FCFS/EDF/RMS + aging
-      ├─ signal.c, isr.c (ring3 kills with 128+signo), syscall.c (52 numbers)
+      ├─ signal.c, isr.c (ring3 kills with 128+signo), syscall.c (57 numbers)
       ├─ elf.c: ELF64 registered loader + argv/envp stack push (16-byte ABI)
-      ├─ ktest.c: 52 self-tests (3 early + 21 mt + 7 fs + 4 vm + 4 smp
-      │   + 4 disk + 5 uid + 4 osh)
+      ├─ ktest.c: 60 self-tests on 2 CPUs, 60 on one CPU, 60 with no NIC
+      │   (network hardware cases skip honestly) -- 3 early + 21 mt + 7 fs
+      │   + 4 vm + 5 smp + 4 disk + 5 uid + 4 osh + 7 net
       └─ shell.c: kernel debug shell (console=debug back door)
-user programs (52): crt0, ulib, sha256 (user twin), etc (shared /etc
+user programs (55): crt0, ulib, sha256 (user twin), etc (shared /etc
   parsing); hello, spawner, fault_div, fault_segv, filetest, forker,
   forkacct, execer, malloctest, sigtest, masktest, pipetest, memhog,
   stackovf; getty, login, osh, id, whoami, who, passwd, useradd, register,
   cat, touch, uidtest, euidtest, shadowtest; echo, grep, init, iotest;
   ls, pwd, rm, cp, mv, mkdir, rmdir, date, sleep, uname, clear, env;
-  wc, head, tail, which, find, cut, thread_hello, threadmix
+  wc, head, tail, which, find, cut, thread_hello, threadmix, smpvm;
+  ping, nc
 build time: mkramfs.py packs /bin into the kernel; mkfatimg.py makes the
   64 MiB FAT32 disk (MBR, LFN) with /etc (an EMPTY passwd -- the
   out-of-box image ships zero accounts; shadow holds only the
   shadow-only "kck" hash anchor; inittab/issue/init/motd); accounts
   and home dirs are created at runtime by the registration wizard
-  and useradd
+  and useradd. v1.2.1: tests use throw-away images
+  (build/test-hd.img, build/shell-hd.img); build/run keep the
+  interactive build/novix-hd.img.
 ```
 
 ## 3. Key mechanisms
@@ -178,27 +186,54 @@ one-pass exit teardown (swap slots freed inside the page-table walk,
 which also required zeroing stale swap-marker PTEs on unmap). See the
 Chinese `docs/DESIGN.md` §4.14.
 
+### 3.11 Networking (v1.3.0)
+A PCI CF8/CFC scan finds the e1000 (8086:100E); BAR0 falls inside the
+[3 GiB, 4 GiB) supervisor identity map boot.S already builds (the APIC
+region), so no new mapping API was needed. Reset, EEPROM MAC, CTRL.SLU
+link-up, 8 TX + 8 RX DMA descriptors; rings and buffers come from the
+identity-mapped kernel heap, so a kmalloc address *is* a physical
+address. A `netd` kernel thread polls the RX ring every tick — no RX
+interrupt in v1.3 (the interrupt/NAPI split is v1.4 work). The stack
+implements ARP (4-entry cache, 100 ms rate limit), IPv4 (header
+checksum, no fragmentation/options), ICMP echo, and UDP (TX checksum 0).
+UDP aimed at our own address (or 127.0.0.1) is delivered straight to the
+local socket queue, so loopback and self-ping work even without a NIC.
+A socket is an ordinary `struct file` (f_op read/write/close, inode
+i_priv -> struct nsock) installed with fd_install, so close/dup2/fork
+inheritance need no special cases; 8 sockets, 4-deep 512-byte queues.
+sendto/recvfrom carry their extra arguments in r10/r8 (int 0x80 clobbers
+rcx); an unresolved ARP returns the pipe-style retry marker -2 and ulib
+retries with a sleep. Kernel-side waiters must `kyield()` explicitly
+after task_sleep_until — kernel threads have no syscall-return
+scheduling point (the v1.3.0 netd spin lesson). No NIC is a normal boot:
+net_init prints `network disabled`, gate K skips the hardware cases, and
+`build.py test -nonet` boots with `-nic none` to prove it. See the
+Chinese `docs/DESIGN.md` §4.15 and the root contract §8.
+
 ## 4. Build and run
 
 ```
-python build.py            # kernel + 52 user programs + 64 MiB FAT32 disk
-python build.py test       # headless: 52 tests, 2 CPUs, exit code gates
-python build.py test -smp 1
+python build.py            # kernel + 55 user programs (keeps interactive disk)
+python build.py image      # rebuild the interactive FAT32 disk (wipes accounts)
+python build.py test       # headless: 60 tests, 2 CPUs; serial markers checked
+python build.py test -smp 1 # single-CPU regression (60 tests)
+python build.py test -nonet # NIC-less boot fallback (-nic none, 60 tests)
+python build.py verify     # 2-CPU + 1-CPU + no-NIC + the 131-check shell matrix
 python build.py run        # boot into the registration/login world
-python tools/test_shell.py # 126 automated checks over three live sessions
+python tools/test_shell.py # 131 automated checks over three live sessions
                            # (NOVIX_QEMU_TRACE=1 keeps a QEMU trace)
 python build.py iso        # novix.iso via grub-mkrescue (host needs
                            # grub-pc-bin + xorriso; skipped honestly
                            # when absent -- QEMU -kernel is the tested path)
 ```
 
-## 5. Differences from a production OS (v1.2.0)
+## 5. Differences from a production OS (v1.3.0)
 
 | Area | Novix today |
 |---|---|
 | Processes | fork/exec/COW **and threads** (v1.2.0: `clone(CLONE_VM)` on a reference-counted shared address space with a per-mm lock, ulib pthread create/join/exit/mutex); no CLONE_FILES/SIGHAND-granular sharing |
 | FS | FAT32 root, procfs, rename/rmdir (rmdir is empty-directory only, no fsck); Unix bits are boot-time fixups in the inode cache |
 | Security | (ruid, euid)/(rgid, egid), SUID, POSIX bits, `access(2)`, PBKDF2 shadow, out-of-box registration; no capabilities/LSM, no ASLR |
-| Syscalls | 52 |
+| Syscalls | 57 |
 | Boot | QEMU -kernel (tested, CI-covered); ISO target (grub-mkrescue, host-tool gated) |
-| Network | none |
+| Network | ARP/IPv4/ICMP/UDP + e1000 (v1.3.0, polled); no fragmentation, no TCP, no DHCP/DNS |

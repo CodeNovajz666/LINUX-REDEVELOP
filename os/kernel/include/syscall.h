@@ -68,6 +68,16 @@
 #define SYS_CLONE       50      /* rdi = flags (CLONE_VM), rsi = usp -> tid */
 #define SYS_SETPGID     51      /* rdi = pid (0 = self), rsi = pgid (0 = new) */
 #define SYS_GETPGRP     52      /* -> pgid */
+/* v1.3.0 -- network (first bite): UDP sockets over the e1000.
+ * sendto/recvfrom carry five arguments: rdi/rsi/rdx/r10/r8 (the int 0x80
+ * entry saves r10/r8 into pt_regs, so a fifth register survives). */
+#define SYS_SOCKET      53      /* rdi = domain, rsi = type, rdx = proto -> fd */
+#define SYS_BIND        54      /* rdi = fd, rsi = port -> 0 */
+#define SYS_SENDTO      55      /* rdi = fd, rsi = buf, rdx = len,
+                                 * r10 = sockaddr (ip u32 + port u16), r8 = 8 */
+#define SYS_RECVFROM    56      /* rdi = fd, rsi = buf, rdx = len,
+                                 * r10 = sockaddr out, r8 = 8 -> bytes */
+#define SYS_PING        57      /* rdi = ip (network order u32), rsi = timeout ms */
 
 /* ioctl requests (TCGETS/TCSETS subset; flags word: bit 0x8 = ECHO) */
 #define TCGETS 0

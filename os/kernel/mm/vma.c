@@ -270,11 +270,7 @@ void mm_free_vmas(struct mm *mm) {
  * still be running on that CR3. The dropping task's own pointers are
  * cleared unconditionally. */
 
-void mm_release(struct task *t) {
-    if (!t || !t->is_user) return;
-    struct mm *mm = t->mm;
-    uint64_t pd = t->page_dir;
-    t->mm = NULL;
+void mm_release_pd(struct mm *mm, uint64_t pd) {
     if (!mm) return;
     if (__atomic_fetch_sub(&mm->refs, 1, __ATOMIC_ACQ_REL) > 1)
         return;                                 /* someone else still holds it */
@@ -284,4 +280,12 @@ void mm_release(struct task *t) {
      * pte_read just to find those markers -- double the walk, every exit.) */
     paging_destroy_user_dir(pd);
     mm_free_vmas(mm);
+}
+
+void mm_release(struct task *t) {
+    if (!t || !t->is_user) return;
+    struct mm *mm = t->mm;
+    uint64_t pd = t->page_dir;
+    t->mm = NULL;
+    mm_release_pd(mm, pd);
 }

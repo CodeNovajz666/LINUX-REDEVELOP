@@ -58,6 +58,7 @@ struct osh_job {
      * osh's children too and need reaping, or each background pipeline
      * leaks zombie slots until the shell exits */
     int pid[OSH_STAGE_MAX];
+    int last_pid;               /* first-reported pid; survives reap zeroing */
     int npids;
     char cmd[48];
     bool used;
@@ -429,6 +430,7 @@ static int run_pipeline(struct osh_stage *stages, int nstages, bool background) 
                     jobs[j].pid[jobs[j].npids++] = pids[i];
                 jobs[j].used = true;
                 jobs[j].done = false;
+                jobs[j].last_pid = jobs[j].pid[jobs[j].npids - 1];
                 char *o = jobs[j].cmd;
                 for (int a = 0; a < stages[0].argc &&
                                 o < jobs[j].cmd + (int)sizeof(jobs[j].cmd) - 1; a++) {
@@ -593,8 +595,7 @@ static int run_builtin(struct osh_stage *st) {
         for (int j = 0; j < OSH_JOB_MAX; j++) {
             if (!jobs[j].used) continue;
             uprintf("[%d] %s pid %d %s\n", j + 1, jobs[j].cmd,
-                    jobs[j].npids > 0 ? jobs[j].pid[jobs[j].npids - 1] : 0,
-                    jobs[j].done ? "done" : "running");
+                    jobs[j].last_pid, jobs[j].done ? "done" : "running");
         }
         last_status = 0;
         return 0;

@@ -1,4 +1,4 @@
-# Novix 驱动编写指南（v1.1.8）
+# Novix 驱动编写指南（v1.3.0）
 
 Novix 的驱动模型是 Linux driver/device 拆分的教学缩样：驱动描述
 "怎么探测、怎么初始化"，设备描述"叫什么、怎么读写"。没有热插拔——
@@ -41,6 +41,12 @@ file` 和打开一个 FAT 文件没有区别。
 参考实现：`drivers/ata.c`（块设备 + MBR 分区）、`drivers/rtc.c`
 （字符设备 + wall clock）、`drivers/driver.c` 内建的
 console/null/zero。
+
+> **v1.3.0 的例外**：e1000 网卡（`net/net.c`）目前**没有**走这条
+> `/dev` 注册路线——它是内核内建的网络设备，由 `netd` 轮询、不向
+> 用户态暴露字符/块节点。PCI 扫描（CF8/CFC）与 DMA 环写法可作
+> 参考；把它并入 driver 注册表（netif 抽象）安排在 v1.4 与 socket
+> VFS 化一起做。
 
 ## 3. 写一个最小字符设备
 

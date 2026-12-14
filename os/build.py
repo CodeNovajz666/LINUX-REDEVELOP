@@ -10,7 +10,7 @@ the Rust module (paging.rs), QEMU to run. Works on Windows/Linux/macOS.
   python build.py run        build, then boot QEMU (milestone C gate, then exit)
   python build.py test       build, boot headless, verify the serial markers
   python build.py verify     run the full gate matrix: test 2CPU, test 1CPU, shell
-  python build.py clean      remove build artifacts
+  python build.py clean      remove build artifacts (keeps the interactive disk)
 
 Both `run` and `test` accept `-smp N` (default 2, v0.7.0): how many CPUs
 QEMU exposes. `-smp 1` is the single-core regression configuration.
@@ -127,6 +127,8 @@ KERNEL_SOURCES = [
     'fs/procfs.c',
     # v0.9.0: password hashing for the login world
     'sha256.c',
+    # v1.3.0: PCI scan + e1000 + ARP/IPv4/ICMP/UDP + UDP sockets
+    'net/net.c',
 ]
 
 USER_PROGRAMS = ['hello', 'spawner', 'fault_div', 'fault_segv', 'stackovf', 'filetest',
@@ -148,7 +150,10 @@ USER_PROGRAMS = ['hello', 'spawner', 'fault_div', 'fault_segv', 'stackovf', 'fil
                  'wc', 'head', 'tail', 'which', 'find', 'cut',
                  # v1.2.0: threads & job control (SYS_CLONE/SETPGID/GETPGRP;
                  # threadmix is the gate F fork+thread page-conservation probe)
-                 'thread_hello', 'threadmix', 'smpvm']
+                 'thread_hello', 'threadmix', 'smpvm',
+                 # v1.3.0: network tools (ping = ICMP echo, nc = UDP loop
+                 # roundtrip with a built-in echo peer)
+                 'ping', 'nc']
 
 def run(cmd, **kw):
     printable = ' '.join(str(c) for c in cmd)
@@ -337,12 +342,18 @@ def parse_smp(argv):
                 smp = int(argv[i])
             except ValueError:
                 sys.exit('usage: -smp N (integer)')
-            if not 1 <= smp <= 8:
-                sys.exit('-smp N: N must be 1..8 (SMP_MAX)')
+            if not 1 <= smp <= 4:
+                sys.exit('-smp N: N must be 1..4 (SMP_MAX)')
         else:
             rest.append(argv[i])
         i += 1
     return smp, rest
+
+def parse_nonnet(argv):
+    """v1.3.0: `-nonet` boots the same kernel without a NIC -- the
+    'no network hardware is a normal boot' contract."""
+    rest = [a for a in argv if a != '-nonet']
+    return ('-nonet' in argv), rest
 
 def interactive_disk_stale():
     """True when the user-space sources are newer than the interactive disk
@@ -362,43 +373,66 @@ def interactive_disk_stale():
         newest = max(newest, os.path.getmtime(mk))
     return newest > os.path.getmtime(INTERACTIVE_IMG)
 
+def check_syscall_doc():
+    """v1.2.1: the syscall reference is part of the gate matrix, not only
+    of `build`/`image`."""
+    run([sys.executable, os.path.join(ROOT, 'tools', 'check_syscalls.py')])
+
 def cmd_build(argv=None):
+    existed = os.path.exists(INTERACTIVE_IMG)
     build_kernel(INTERACTIVE_IMG, 'if-missing')
-    if os.path.exists(INTERACTIVE_IMG):
+    if existed:
         print(f'note: kept interactive disk {INTERACTIVE_IMG}')
         print('note: `python build.py image` refreshes it (wipes accounts/files)')
+    else:
+        print(f'note: created a fresh interactive disk {INTERACTIVE_IMG}')
     # v1.0.0: keep the syscall reference honest (ROADMAP acceptance #4)
-    run([sys.executable, os.path.join(ROOT, 'tools', 'check_syscalls.py')])
+    check_syscall_doc()
 
 def cmd_image(argv=None):
     print(f'image: rebuilding {INTERACTIVE_IMG}')
     print('image: all accounts and files on that disk will be lost')
     build_kernel(INTERACTIVE_IMG, 'always')
-    run([sys.executable, os.path.join(ROOT, 'tools', 'check_syscalls.py')])
+    check_syscall_doc()
 
-def qemu_cmd(smp=2, append='root=/dev/hd0', image=INTERACTIVE_IMG):
+def qemu_cmd(smp=2, append='root=/dev/hd0', image=INTERACTIVE_IMG, net=True):
     # sockets=N: one physical package per CPU. SeaBIOS writes the MP table
     # with one processor entry per package when HTT is on (default topology
     # underreports cores), so a plain "-smp 2" makes mp.c find a single cpu.
     # v0.8.0: the FAT32 root sits on the IDE primary master (ATA 0x1F0);
     # -rtc base=localtime puts the host's local time in CMOS.
     # v1.2.1: `image` selects the throw-away test disk or the interactive one.
+    # v1.3.0: user-mode net + e1000 (the seeded guest address is 10.0.2.15,
+    # which is exactly NET_DEFAULT_IP). net=False is the no-NIC boot path.
     ensure_tools(qemu=True)
     cmd = [QEMU, '-kernel', os.path.join(BUILD, 'kernel.elf'), '-m', '128M',
            '-smp', f'{smp},sockets={smp},cores=1,threads=1',
            '-display', 'none', '-device', 'isa-debug-exit',
            '-drive', f'file={image},format=raw,if=ide,index=0,media=disk',
            '-rtc', 'base=localtime']
+    if net:
+        cmd += ['-netdev', 'user,id=n0', '-device', 'e1000,netdev=n0']
+    else:
+        cmd += ['-nic', 'none']       # QEMU pc would otherwise add a default e1000
     if append:
         cmd += ['-append', append]
     return cmd
 
 def cmd_run(argv):
-    smp, _ = parse_smp(argv)
+    smp, rest = parse_smp(argv)
+    # v1.3.0 fix: a stale interactive disk boots a new kernel against an old
+    # /bin (wrong uname/motd, missing tools). Refuse by default; the escape
+    # hatch exists for users who know they want the old disk.
+    allow_stale = '-allow-stale' in rest
+    if interactive_disk_stale() and not allow_stale:
+        print('error: the interactive disk is older than build/user sources.')
+        print('error: booting it would mix this kernel with an old /bin')
+        print('error: (wrong uname/motd, missing tools such as ping/nc).')
+        print('error: run `python build.py image` to rebuild it')
+        print('error: (wipes accounts and files on that disk), or')
+        print('error: `python build.py run -allow-stale` to boot anyway.')
+        sys.exit(2)
     build_kernel(INTERACTIVE_IMG, 'if-missing')
-    if interactive_disk_stale():
-        print('warning: build/user is newer than the interactive disk;')
-        print('warning: run `python build.py image` to refresh /bin (wipes it)')
     print(f'booting with {smp} cpu(s) (gates C-J run in the init task, '
           f'then a fresh system runs first-boot registration -- you set '
           f'the root password and create your user; later boots ask you '
@@ -428,11 +462,11 @@ def validate_kernel_serial(text, smp):
         return False
     return True
 
-def run_kernel_test(smp):
+def run_kernel_test(smp, net=True):
     build_kernel(TEST_IMG, 'always')
     serial_log = os.path.join(BUILD, 'serial.log')
-    cmd = qemu_cmd(smp, image=TEST_IMG) + ['-serial', 'file:' + serial_log,
-                                           '-no-reboot']
+    cmd = qemu_cmd(smp, image=TEST_IMG, net=net) + ['-serial', 'file:' + serial_log,
+                                                    '-no-reboot']
     try:
         rc = subprocess.run(cmd, timeout=180).returncode
     except subprocess.TimeoutExpired:
@@ -445,9 +479,12 @@ def run_kernel_test(smp):
     return validate_kernel_serial(text, smp) and rc == 1, rc, text
 
 def cmd_test(argv):
-    smp, _ = parse_smp(argv)
-    ok, rc, text = run_kernel_test(smp)
-    print(f'kernel test smp={smp}: {"PASS" if ok else "FAIL"} (qemu exit {rc})')
+    nonet, rest = parse_nonnet(argv)
+    smp, _ = parse_smp(rest)
+    check_syscall_doc()
+    ok, rc, text = run_kernel_test(smp, net=not nonet)
+    print(f'kernel test smp={smp}{" no-nic" if nonet else ""}: '
+          f'{"PASS" if ok else "FAIL"} (qemu exit {rc})')
     if not ok:
         print('---- serial tail (full log: build/serial.log) ----')
         for line in text.splitlines()[-80:]:
@@ -455,14 +492,18 @@ def cmd_test(argv):
     sys.exit(0 if ok else 1)
 
 def cmd_verify(argv=None):
-    """v1.2.1: one entry point for the full gate matrix; stops at the first
-    failing stage and returns non-zero."""
+    """v1.2.1: one entry point for the full gate matrix; every stage runs
+    (so the summary is complete) and any failure makes the exit non-zero."""
+    check_syscall_doc()
     outcomes = []
-    for smp in (2, 1):
-        ok, rc, text = run_kernel_test(smp)
-        print(f'verify: kernel smp={smp}: '
+    # v1.3.0: the matrix keeps both CPU counts and adds the no-NIC boot
+    # (the network stack must be optional; its tests skip, not fail).
+    for smp, net in ((2, True), (1, True), (2, False)):
+        ok, rc, text = run_kernel_test(smp, net=net)
+        tag = f'smp={smp}' + ('' if net else ' no-nic')
+        print(f'verify: kernel {tag}: '
               f'{"PASS" if ok else "FAIL"} (qemu exit {rc})')
-        outcomes.append((f'kernel smp={smp}', ok))
+        outcomes.append((f'kernel {tag}', ok))
         if not ok:
             for line in text.splitlines()[-60:]:
                 print(line)

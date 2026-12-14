@@ -212,7 +212,7 @@ LOGIN_EXPECT = [
     ('osh procfs cpuinfo',   'ncpu 2'),
     ('osh procfs version',   'x86_64 -- a real OS'),
     ('osh date local',       'local (unix'),    # the RTC line, kernel-formatted
-    ('osh uname',            'Novix 1.2.1'),    # uname and the banners agree
+    ('osh uname',            'Novix 1.3.0'),    # uname and the banners agree
                                                 # on the version again (v1.1.0)
     # v1.1.1: the history ring numbers entries chronologically and retires
     # the oldest past 32 -- the listing shows the raw (pre-expansion) lines
@@ -230,6 +230,14 @@ LOGIN_EXPECT = [
     # few seconds old) still lists as a live job afterwards
     ('osh ctrl-c kills fg',  'rc=130'),
     ('osh ctrl-c bg alive',  '[1] sleep 30 pid'),
+    # v1.3.0: UDP loopback through socket/bind/sendto/recvfrom, and a real
+    # ICMP echo answered by QEMU's user-net gateway
+    ('osh nc loopback',      'NC-ECHO-OK'),
+    ('osh ping reply',       '40 bytes from 10.0.2.2'),
+    ('osh ping stats',       '2 packets transmitted, 2 received, 0% loss'),
+    # v1.3.0 fix: Ctrl-C must reach a program blocked inside the ping
+    # syscall (the wait loop re-enables IRQs); 130 = 128+SIGINT(2)
+    ('osh ctrl-c ping',      'pingkill=130'),
 ]
 LOGIN_COUNT_EXPECT = [
     # register's own retype prompt, then passwd's roundtrip one
@@ -243,7 +251,7 @@ LOGIN_COUNT_EXPECT = [
     # v1.0.0: 'cat /etc/motd | grep Novix > /tmp/x' + cat -- the needle
     # hits the boot banner (1), motd at each of the two logins (2) and the
     # redirected copy (1)
-    ('osh motd pipeline', 'Novix 1.2.1 -- a real OS', 4),
+    ('osh motd pipeline', 'Novix 1.3.0 -- a real OS', 4),
     # variable + redirect + pipe + grep + cat: two cats of derived files;
     # the echoed command lines only ever contain '$p-pipe', never the value
     ('osh var+pipe+redirect', 'zz-pipe', 2),
@@ -271,6 +279,9 @@ LOGIN_EXACT_EXPECT = [
     ('osh head line', 'hh-line-1', 2),
     ('osh tail line', 'hh-line-2', 2),
     ('osh cut field', 'yy-2', 2),
+    # v1.3.0 fix: `jobs` must keep a finished job's pid instead of
+    # printing the zeroed reap slot ("hello pid 0 done")
+    ('no pid-0 jobs row', 'pid 0 done', 0),
 ]
 
 # session 3 (v1.0.0): fresh boot -- the accounts registered in session 2
@@ -297,7 +308,9 @@ def start_qemu(append):
             '-serial', 'stdio', '-display', 'none', '-no-reboot',
             '-smp', '2,sockets=2,cores=1,threads=1',
             '-drive', f'file={DISK},format=raw,if=ide,index=0,media=disk',
-            '-rtc', 'base=localtime']
+            '-rtc', 'base=localtime',
+            # v1.3.0: the same user-net + e1000 the kernel gate boots with
+            '-netdev', 'user,id=n0', '-device', 'e1000,netdev=n0']
     if QEMU_TRACE:
         argv += ['-d', 'int,cpu_reset',
                  '-D', os.path.join(ROOT, 'build', 'qemu_trace.log')]
@@ -558,6 +571,7 @@ send_typed('echo $c-comment # gone', wait=0.8)
 # background job: the [n] notice prints immediately, wait reaps it
 send_typed('hello &', wait=0.8)
 wait_for(out, b'[1] pid ')
+send_typed('jobs', wait=0.8)                 # v1.3.0 fix: the pid survives reaping
 send_typed('wait', wait=2.0)
 # ---- v1.0.0: osh debug reports (kernel syscalls 39-41) ----
 send_typed('ps', wait=0.8)
@@ -664,6 +678,16 @@ send('\x03', wait=1.2)                          # SIGINT -> the job's group
 send_typed('echo rc=$?', wait=0.8)              # 130 = 128+SIGINT(2)
 send_typed('sleep 2', wait=3.0)                 # the prompt is usable again
 send_typed('jobs', wait=0.8)                    # the background job survived
+# ---- v1.3.0: the network tools (e1000 + UDP sockets + ICMP) ----
+send_typed('nc', wait=1.5)                      # bind/sendto/recvfrom roundtrip
+wait_for(out, b'NC-ECHO-OK')
+send_typed('ping 10.0.2.2 2', wait=4.0)         # QEMU user-net gateway
+wait_for(out, b'2 packets transmitted, 2 received')
+# v1.3.0 fix: a long ping is a program blocked inside the syscall -- Ctrl-C
+# must kill it (the wait loop enables IRQs so the serial IRQ sees 0x03)
+send_typed('ping 10.0.2.2 10', wait=1.0)
+send('\x03', wait=1.5)
+send_typed('echo pingkill=$?', wait=0.8)
 send_typed('cd /home/ktest', wait=0.6)       # home again for passwd/logout
 # passwd roundtrip: ktest execs the SUID binary and changes its own password
 send_typed('passwd')

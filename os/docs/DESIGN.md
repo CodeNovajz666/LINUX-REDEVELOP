@@ -7,7 +7,7 @@ Novix 的灵感来自 **Linux 的 PCB（进程控制块）进程管理模型**�
 不再模拟进程管理，而是真正引导、真正切换 CPU 上下文、真正管理页表、
 真正从 ring0 进入 ring3 运行用户程序、真正在多个核心上并行调度。
 
-本文描述 v1.2.0 的架构现状。跨版本"定死不动"的契约
+本文描述 v1.3.0 的架构现状。跨版本"定死不动"的契约
 （地址空间分区、信号编号、syscall ABI、SMP 不变量）见仓库根目录
 [DESIGN.md](../../DESIGN.md)，版本计划见 [ROADMAP.md](../../ROADMAP.md)。
 
@@ -24,8 +24,8 @@ Novix 的灵感来自 **Linux 的 PCB（进程控制块）进程管理模型**�
 - 真实内存管理：物理页位图 + 引用计数、内核堆、四级页表
   （**Rust 模块** paging.rs）、按需分页、COW fork、交换
   （kswapd 时钟算法）、匿名 mmap
-- ring3 用户态：int 0x80 系统调用（52 个，含 dup2/rename/rmdir/
-  setreuid/access/clone/setpgid）、ELF64 加载器、
+- ring3 用户态：int 0x80 系统调用（57 个，含 dup2/rename/rmdir/
+  setreuid/access/clone/setpgid/socket/bind/sendto/recvfrom/ping）、ELF64 加载器、
   每进程独立地址空间、sbrk 堆 + 用户态 malloc/free、信号
   （捕获/屏蔽/sigreturn 蹦床）、管道、argv/envp 传递
   （main(argc,argv) + environ）
@@ -48,12 +48,16 @@ Novix 的灵感来自 **Linux 的 PCB（进程控制块）进程管理模型**�
   交互 shell（Tab 补全 / 命令历史 / 行编辑 / Ctrl+C）
 - **v1.1.x 交互与安全补齐**：行编辑、rename/rmdir、PBKDF2、
   守护栈、environ、文本工具箱、身份四元组、procfs（见 §4.13）
-- C + Rust 双语言内核；内建自测试套件（无断言不发布，52 项），
+- **网络入门（v1.3.0）**：PCI 扫描 + e1000（MMIO + DMA 环）、ARP、
+  IPv4、ICMP echo、UDP；socket 走 fd 表；`netd` 轮询收包；
+  `/bin/ping` 与 `/bin/nc`；无网卡时照常启动（见 §4.15）
+- C + Rust 双语言内核；内建自测试套件（无断言不发布，双核 60 项 /
+  单核 60 项 / 无网卡 60 项），
   串口日志可用于 CI
 
-**非目标（1.3+；线程已在 1.2.0 兑现）**
-- 网络、文件回写 mmap、fsck/日志、ATA 中断模式
-  （以上均在 ROADMAP）
+**非目标（1.4+）**
+- TCP 与 socket VFS 完整化、RX 中断/NAPI、文件回写 mmap、
+  fsck/日志、ATA 中断模式（以上均在 ROADMAP）
 
 ## 2. 从模块到 OS 的映射
 
@@ -69,7 +73,7 @@ Novix 的灵感来自 **Linux 的 PCB（进程控制块）进程管理模型**�
 | security.c 明文口令 | user/（login/passwd/register/etc.c）+ sha256.c | 真登录：PBKDF2-HMAC-SHA256 /etc/shadow、getty→login→osh、SUID（v0.9.0）+ 首启注册向导（v1.0.0）✅ |
 | smp.c 空壳 | smp/（mp.c + apic.c + smp.c + trampoline.S）| 真多核：AP 启动/自旋锁/IPI/TLB shootdown（v0.7.0）✅ |
 | procman ioctl | syscall.c int 0x80 | 真正跨越特权级，52 个编号；原来的假 /proc/procman 由真 procfs（v1.1.8）接棒 |
-| comprehensive_test 无断言 | ktest.c | 全部带断言 + CI 退出码，52 项 |
+| comprehensive_test 无断言 | ktest.c | 全部带断言 + CI 退出码，双核 53 项（单核 52） |
 
 ## 3. 架构
 
@@ -103,21 +107,22 @@ QEMU (x86_64, -smp 2, -m 128M, IDE 硬盘 + RTC localtime)
       ├─ signal.c: 生成/投递（两投递点）/sigreturn 蹦床/sigprocmask
       ├─ isr.c: 异常分流（ring3 杀进程 128+signo / ring0 panic）、
       │   IPI 处理、dump_regs（CR3/CR2/LAPIC id/GS base 分诊行）
-      ├─ syscall.c: int 0x80 → 52 个编号（exit..getpgrp）
+      ├─ syscall.c: int 0x80 → 57 个编号（exit..ping）
       ├─ elf.c: ELF64 登记式加载（FILE VMA 惰性映射）+ argv/envp 压栈
-      ├─ ktest.c: 52 项自测（3 early + 21 mt + 7 fs + 4 vm + 4 smp
-      │   + 4 disk + 5 uid + 4 osh）
+      ├─ ktest.c: 60 项自测（2 CPU；1 CPU / 无网卡同为 60）
+      │   ——3 early + 21 mt + 7 fs + 4 vm + 5 smp + 4 disk + 5 uid + 4 osh + 7 net
       └─ shell.c: 串口/键盘交互 shell（20 命令 + Tab 补全 + 历史，
           v0.9.0 起 console=debug 调试后门；v1.0.0 起默认路径是
           内核 pid 1 监督用户态 /bin/init）
-用户程序 os/user/（52 个）: crt0 + ulib(malloc/printf/syscall 包装)
+用户程序 os/user/（55 个）: crt0 + ulib(malloc/printf/syscall 包装)
   + sha256(用户态孪生) + etc(登录世界共用 /etc 解析)，
   hello, spawner, fault_div, fault_segv, stackovf, filetest, forker,
   forkacct, execer, malloctest, sigtest, masktest, pipetest, memhog,
   getty, login, osh, id, whoami, who, passwd, useradd, register,
   cat, touch, uidtest, euidtest, shadowtest, echo, grep, init, iotest,
   ls, pwd, rm, cp, mv, mkdir, rmdir, date, sleep, uname, clear, env,
-  wc, head, tail, which, find, cut, thread_hello, threadmix
+  wc, head, tail, which, find, cut, thread_hello, threadmix, smpvm,
+  ping, nc
 构建期: tools/mkramfs.py 将用户 ELF64 打包为 NRFS initrd 嵌入内核，
         启动时 ramfs_mount_initrd() 解包到 /bin/；tools/mkfatimg.py
         生成 64 MiB FAT32 镜像（MBR + LBA 2048 分区 + LFN 项）作
@@ -181,12 +186,14 @@ cs=0x1B|3/ss=0x23|3+用户栈。
 - 交换：PMM 预留 1024 帧槽池；kswapd 水位触发，脏 FILE 页按
   MAP_PRIVATE 语义换出（绝不回写 ramfs ELF inode），COW 共享页
   跳过；fork 前 swap_prefault 赎回全部换出页
-- TLB 语义（页目录单加载不变量）：用户页目录至多同时加载在一核
-  （on_cpu 所有权的推论），任务切换必重载 CR3 全量冲刷——改写
-  **当前任务** PTE（COW/munmap/缺页）本地 invlpg 即够；唯 kswapd
-  改写**他人** PTE 时广播 shootdown IPI（对端按 CR3 匹配）。
-  共享 mm（refs>1）的 COW 解析必须对同页广播 shootdown：兄弟线程
-  只读该页时不会写缺页，单靠本地 invlpg 会继续读旧帧。
+- TLB 语义（v1.2.0 线程后修订）：一个任务至多在一核运行，但一个
+  用户页目录可以同时加载在多核——`CLONE_VM` 线程共享 (mm, page_dir)，
+  各自拥有 on_cpu 归属。任务切换必重载 CR3 全量冲刷，但不能据此
+  推出"同一页目录只有一核在用"：`refs==1` 的 COW/munmap/缺页本地
+  invlpg 即可；`refs>1` 的 COW/munmap/brk 收缩必须广播 shootdown，
+  否则兄弟线程的只读 TLB 项会继续读旧帧（`smp_shared_mm` 门禁覆盖
+  这一场景）；kswapd 改写**他人** PTE
+  时同样广播（对端按 CR3 匹配）。
   shootdown 请求进入 (pd, [lo,hi)) 环形队列（64 项）——
   munmap/brk 收缩整段一次广播，接收端宽范围（>32 页）直接全量
   冲刷，落后超过队列深度则重载 CR3；旧单槽邮箱会被新请求覆盖而
@@ -396,6 +403,10 @@ DESIGN.md §6。
 - **销毁单遍**：mm_release 的 swap 槽回收并入页表销毁遍历
   （paging.rs free_pd 经 `mm_swap_slot_release` 放槽）——原按 VA
   预扫每页一次四级查表；前提是 unmap 清零 stale swap 标记
+- **exec 的 CR3 顺序（2026-12-14 修复）**：先 `paging_load_cr3(new)`
+  再 `mm_release_pd(old_mm, old_pd)`。旧代码先销毁旧目录再切 CR3，
+  内核仍在旧页表上执行；另一 CPU 复用并清零被释放的页表帧时，
+  内核低区映射消失 → ring0 #PF → #DF → 三重故障（trace 实测）
 - **收版前性能二轮（2026-11-02）**：lib 宽化（rep movsq/stosq）、
   目录枚举 foreach 单遍（原 readdir(i) 逐项重扫 O(N²)）、FAT32
   链尾缓存 O(1) 追加 + 整簇直读直写、fork 单次 CR3 重载、TLB
@@ -404,49 +415,86 @@ DESIGN.md §6。
 - 契约全文见根目录 DESIGN.md §7（mm 引用计数、每地址空间锁、
   进程组路由、教学偏差清单）
 
+### 4.15 网络（v1.3.0）
+
+- **PCI 与设备**：CF8/CFC 配置空间扫描找 `8086:100E`；BAR0 是
+  MMIO，落在 boot.S 已建的 [3 GiB, 4 GiB) supervisor 恒等映射内
+  （与 APIC 同区，无新映射 API）。复位后从 EEPROM 读 MAC
+  （52:54:00:12:34:56），CTRL.SLU 建链，STATUS.LU 判链路。
+- **DMA 环**：8 项 TX + 8 项 RX 描述符，环与缓冲区全部来自内核堆
+  （恒等映射故 kmalloc 地址即物理地址）。TX 用 `tx_busy[]` 记住
+  哪些槽尚未被硬件回写 DD；RX 每次处理把描述符交还（RDT）后轮询
+  下一项。**收包是轮询**：`netd` 内核线程每 tick 调一次
+  `e1000_poll()`，不在中断上下文——RX 中断与 NAPI 下半部是 v1.4。
+- **协议**：ARP 请求/应答 + 4 项缓存（100 ms 限速）、IPv4 首部
+  校验和、ICMP echo 请求/应答、UDP（发送校验和置 0）。目标为本机
+  地址的 UDP 直接入 socket 队列，127.0.0.1 等价；本机 ping 返回
+  0 ms。因此无网卡时回环语义仍成立。
+- **socket = 文件**：`socket(2)` 分配 `struct nsock`（内嵌 inode），
+  装进 `struct file` 走 `fd_install`；`f_op->read/write/close` 分别
+  对应接收、发送（需先 sendto 记住 peer）与释放。`dup2`/fork 继承
+  /close 全部复用既有 fd 机制。每 socket 4 条 512 字节队列，
+  最多 8 个 socket；未 bind 的首次 sendto 自动取 49152+ 临时端口。
+- **五参数 ABI**：sendto/recvfrom 的 sockaddr 指针走 r10、长度走
+  r8（int 0x80 破坏 rcx）。ARP 未解析返回 -2（与 pipe 同值），
+  ulib 以 usleep 重试；接收空队列 -2，`urecvfrom` 循环即阻塞读。
+  内核侧调用者在 `task_sleep_until` 后必须显式 `kyield()`（内核
+  线程没有 syscall 返回路径的调度点——v1.3.0 的 netd 自旋教训）。
+- **无网卡回退**：`net_init()` 打印 `network disabled` 后返回，
+  `net_start()` 不建 netd；gate K 的硬件项打印 skip，回环/自 ping
+  照过。`build.py test -nonet`（QEMU `-nic none`）专门验证它。
+- **工具**：`/bin/ping`（默认 10.0.2.2，逐包 RTT + 统计）、
+  `/bin/nc`（无参数走 127.0.0.1:7000 回环自检，带参数单发 UDP）。
+- 契约全文见根目录 DESIGN.md §8。
+
 ## 5. 构建与运行
 - 编译器：zig cc（clang+lld，`-target x86_64-freestanding`，
   `-mno-red-zone`）+ rustc（`x86_64-unknown-none` staticlib，
   `-C relocation-model=static`）；Windows 下工具链内置于 `tools/`
-- `python build.py` 全量构建；`build.py run` QEMU 交互（默认
-  2 CPU）；`build.py test [-smp N]` 无人值守自测（串口日志 +
-  isa-debug-exit 退出码，1 = 全过）
-- `python tools/test_shell.py`：交互式 shell 自动化（126 项检查，
+- `python build.py` 全量构建（保留交互盘，缺失才创建）；
+  `build.py image` 显式重建交互 FAT32 盘（清空账户）；
+  `build.py run` QEMU 交互（默认 2 CPU）；
+  `build.py test [-smp N] [-nonet]` 无人值守自测，校验串口标记、
+  零失败汇总和在线 CPU 数，不再只看 isa-debug-exit 退出码；
+  `build.py verify` 串跑双核、单核、无网卡和 shell 四套门禁
+- `python tools/test_shell.py`：交互式 shell 自动化（131 项检查，
   三会话：console=debug 内核 shell 全量回归 54 项 + 首启注册/
-  登录/脚本化/工具箱/线程作业控制 70 项 + 注册账户断电存续 2 项，
-  会话跑在 2 CPU 上；脚本启动时自行从 build/user 重建零账户镜像）
+  登录/脚本化/工具箱/线程作业控制/网络 75 项 + 注册账户断电存续
+  2 项，会话跑在 2 CPU 上；使用一次性 `build/shell-hd.img`，
+  启动时从 build/user 重建，不覆盖交互盘）
 - 用户程序构建为 ELF64 后由 `tools/mkramfs.py` 打包 NRFS initrd
   嵌入内核，启动时解包挂到 `/bin/`；`tools/mkfatimg.py` 同步生成
   64 MiB FAT32 镜像（同一批 /bin + novix.txt 标记文件）挂 IDE
   主盘，run/test 以 `-rtc base=localtime -append root=/dev/hd0`
   启动——FAT32 做根，无卷时内核诚实回退 ramfs
 - `build.py iso`：grub-mkrescue 生成 novix.iso（宿主缺 grub 工具链
-  时如实跳过）；`tools/check_syscalls.py` 随构建比对 docs/syscall.md
-  与 syscall.h（ROADMAP 验收 #4）
-- 收版硬门槛：`build.py test -smp 2` 与 `-smp 1` 双跑 +
-  `test_shell.py` 三者全绿
+  时如实跳过）；`tools/check_syscalls.py` 随构建/测试/`verify` 比对
+  docs/syscall.md 与 syscall.h（ROADMAP 验收 #4）
+- 收版硬门槛：`build.py test -smp 2`、`-smp 1`、`-nonet` 三跑 +
+  `test_shell.py` 全绿
 
-## 6. 与真实 OS 的差距（v1.2.0）
+## 6. 与真实 OS 的差距（v1.3.0）
 
 Novix 在"机制"意义上是真实 OS：真引导、真抢占、真跨特权级、
 真多核。但与 Linux 等生产级 OS 相比仍有实质差距，如实列出
 （与当初"诚实移除假子系统"同一精神）：
 
-| 维度 | 真实 OS（以 Linux 为参照） | Novix 1.2.1 现状 |
+| 维度 | 真实 OS（以 Linux 为参照） | Novix 1.3.0 现状 |
 |---|---|---|
 | 进程创建 | fork()/exec()/COW、线程 | fork/exec/COW **与线程**已落地（v1.2.0：clone(CLONE_VM) 共享引用计数地址空间、每地址空间锁、ulib pthread 四件）；无 CLONE_FILES/SIGHAND 粒度共享 |
 | 文件系统 | VFS + 持久化文件系统 | VFS/ramfs/devfs/procfs/管道/FAT32 持久根（LFN）+ 权限位 + per-task cwd 已落地；rename/rmdir 已有（rmdir 限空目录）、无 fsck、权限不落盘 |
 | 虚拟内存 | 按需分页、COW、交换、mmap、brk、rmap | 前四者 + 32 KiB 守护栈已落地；无反向映射、无文件回写 mmap |
-| IPC 与信号 | 信号、管道、共享内存、socket | 信号+管道已落地；无 shm/socket |
+| IPC 与信号 | 信号、管道、共享内存、socket | 信号+管道+**UDP socket**（v1.3.0，socket 是普通 fd）已落地；无 shm/TCP |
 | 多核与同步 | per-CPU 队列、RCU、可抢占内核 | 单全局就绪队列（教学规模够用）；仅自旋锁 |
-| 设备驱动 | 统一驱动模型，磁盘/网络/USB | VGA、COM1、PS/2、PIT/LAPIC、ATA 磁盘、RTC 已统一注册进 /dev；无网络/USB/GPU |
-| 系统调用 | 300+ | 52 个 |
+| 设备驱动 | 统一驱动模型，磁盘/网络/USB | VGA、COM1、PS/2、PIT/LAPIC、ATA 磁盘、RTC 已统一注册进 /dev；**e1000 由 net.c 直接持有**（v1.3.0，尚未进 driver 注册表）；无 USB/GPU |
+| 系统调用 | 300+ | 57 个 |
 | 安全 | 用户/权限/能力/LSM、ASLR | (ruid,euid)/(rgid,egid) + 登录链 + 开箱注册 + VFS 权限位 + SUID + access(2) + PBKDF2 已落地；无能力/LSM/ASLR |
 | 平台 | 64 位、UEFI/ACPI、真实硬件 | 64 位 ✅；仅 QEMU -kernel；poweroff 依赖 isa-debug-exit |
-| 网络 | 完整 TCP/IP 协议栈 | 无 |
+| 网络 | 完整 TCP/IP 协议栈 | ARP/IPv4/ICMP/UDP + e1000（v1.3.0）；无分片、无 TCP、无 DHCP/DNS，收包是 10 ms 轮询而非中断 |
 | 时钟 | HPET/RTC 墙钟、时区 | 每核单调 tick + RTC 墙钟（`date` 打本地时间）；无时区机制 |
 
-上述差距即 ROADMAP 的主要来源：1.3-1.4 网络、2.0 架构演进
-（真机引导、man 手册等）。线程与作业控制已在 1.2.0 落地
+上述差距即 ROADMAP 的主要来源：1.4 TCP 与 socket VFS 完整化、
+2.0 架构演进（真机引导、man 手册等）。线程与作业控制在 1.2.0 落地
 （clone(CLONE_VM) + mm 引用计数/每地址空间锁 + pthread 四件 +
-进程组 Ctrl-C 路由，契约见根 DESIGN.md §7）。
+进程组 Ctrl-C 路由，契约见根 DESIGN.md §7）；网络入门在 1.3.0 落地
+（e1000 + ARP/IPv4/ICMP/UDP + UDP socket，契约见根 DESIGN.md §8）。

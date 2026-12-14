@@ -16,6 +16,7 @@
 #include "mm.h"
 #include "signal.h"
 #include "pic.h"
+#include "net.h"
 #include "lib.h"
 
 /* Syscall ABI (v0.3.0, x86_64): int 0x80 with rax = syscall number,
@@ -717,6 +718,52 @@ static long sys_rmdir(uint64_t upath) {
     return vfs_rmdir(path);
 }
 
+/* ---- v1.3.0: network (UDP sockets + ping) ---- */
+
+/* The five-argument calls ride rdi/rsi/rdx/r10/r8 (System V order, with
+ * rcx -- clobbered by int 0x80 -- skipped). Every user pointer is VMA-
+ * validated here before net.c dereferences it, same contract as the
+ * other syscalls. A socket is an ordinary fd; close(2) releases it. */
+static long sys_socket(uint64_t domain, uint64_t type, uint64_t proto) {
+    struct task *cur = current_task();
+    if (!cur || !cur->is_user) return -1;
+    return net_sys_socket(domain, type, proto);
+}
+
+static long sys_bind(uint64_t fd, uint64_t port) {
+    struct task *cur = current_task();
+    if (!cur || !cur->is_user) return -1;
+    return net_sys_bind((int)(int32_t)fd, port);
+}
+
+static long sys_sendto(struct pt_regs *r) {
+    struct task *cur = current_task();
+    if (!cur || !cur->is_user) return -1;
+    if (r->rdx > NET_UDP_MAX) return -1;
+    if (!user_span_ok(cur, r->rsi, r->rdx, 0)) return -1;
+    if (r->r8 < 8 || !user_span_ok(cur, r->r10, 8, 0)) return -1;
+    return net_sys_sendto((int)(int32_t)r->rdi, (const void *)(uintptr_t)r->rsi,
+                          r->rdx, r->r10, r->r8);
+}
+
+static long sys_recvfrom(struct pt_regs *r) {
+    struct task *cur = current_task();
+    if (!cur || !cur->is_user) return -1;
+    if (r->rdx > NET_UDP_MAX) return -1;
+    if (!user_span_ok(cur, r->rsi, r->rdx, 1)) return -1;
+    if (r->r8 && (r->r8 < 8 || !user_span_ok(cur, r->r10, 8, 1))) return -1;
+    return net_sys_recvfrom((int)(int32_t)r->rdi, (void *)(uintptr_t)r->rsi,
+                            r->rdx, r->r10, r->r8);
+}
+
+static long sys_ping(uint64_t ip, uint64_t timeout_ms) {
+    struct task *cur = current_task();
+    if (!cur || !cur->is_user) return -1;
+    if (ip == 0 || ip > 0xFFFFFFFFull) return -1;
+    if (timeout_ms == 0 || timeout_ms > 10000) return -1;   /* cap: 10 s */
+    return net_sys_ping(ip, timeout_ms);
+}
+
 /* datetime: the RTC wall clock, pre-formatted by the shared builder the
  * kernel debug shell's `date` uses. -1 when the RTC is not sane. */
 static long sys_datetime(uint64_t ubuf, uint64_t len) {
@@ -912,6 +959,21 @@ void syscall_dispatch(struct pt_regs *r) {
         break;
     case SYS_GETPGRP:
         ret = sys_getpgrp();
+        break;
+    case SYS_SOCKET:                              /* v1.3.0 */
+        ret = sys_socket(r->rdi, r->rsi, r->rdx);
+        break;
+    case SYS_BIND:
+        ret = sys_bind(r->rdi, r->rsi);
+        break;
+    case SYS_SENDTO:
+        ret = sys_sendto(r);
+        break;
+    case SYS_RECVFROM:
+        ret = sys_recvfrom(r);
+        break;
+    case SYS_PING:
+        ret = sys_ping(r->rdi, r->rsi);
         break;
     case SYS_POWEROFF:
         kprintf("poweroff: requested by pid %d (%s)\n",

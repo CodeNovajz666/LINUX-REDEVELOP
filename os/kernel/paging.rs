@@ -466,6 +466,15 @@ pub extern "C" fn paging_cow_fault(pml4_pa: u64, va: u64) -> i32 {
 /// walk is the whole teardown (frames + slots).
 #[no_mangle]
 pub extern "C" fn paging_destroy_user_dir(pml4_pa: u64) {
+    // Fail-fast guard for the v1.3.0 exec contract: never free the directory
+    // the CPU is executing on. The kernel's code, stack and IDT live in the
+    // low map that this directory supplies; freeing its frames lets another
+    // CPU reuse and zero them, which used to surface as a silent ring0
+    // #PF -> #DF -> triple fault. Exec loads the new CR3 first; reapers only
+    // release off-CPU zombies.
+    if pml4_pa == paging_cur_cr3() {
+        panic!("paging_destroy_user_dir: refusing to free the live CR3");
+    }
     unsafe {
         let pml4 = pml4_pa as *mut u64;
         for i in 0..ENTRIES {

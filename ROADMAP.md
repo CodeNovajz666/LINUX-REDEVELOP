@@ -760,7 +760,9 @@ QEMU `-smp 2/4` 下真并行；锁模型从"关中断"升级到自旋锁/每 CPU
       单加载不变量**豁免：on_cpu 所有权保证用户页目录至多同时加载
       在一个核，任务切换必重载 CR3 全量冲刷，本地 invlpg 即够；
       唯 kswapd 改写**非当前运行任务**的 PTE 需广播 IPI（对端按
-      CR3 匹配 invlpg）
+      CR3 匹配 invlpg）。**v1.2.0 线程共享 mm 后此前提已修订**：
+      共享 mm 可同时加载在多核，COW/munmap/brk 必须广播；见
+      DESIGN.md §5.4 与 v1.2.1 的 `smp_shared_mm` 门
 - [x] `ktest.c`：31 smp_topology（发现数=在线数、每核 idle 就绪、
       %gs 自洽）、32 spinlock_contention（4 线程 4x25000 精确
       计数）、33 cross_cpu_run（6 线程 400 次 yield 跨核联合 +
@@ -1119,7 +1121,8 @@ shell。这一版把"用户与 OS 的交互"补齐——常用操作在 osh 内
 
 ### 主线总览
 
-从 v1.2.0 基线开始的近期实施顺序、源码依据和逐项验收见 [改进计划](os/docs/improvement-plan.md)。
+从 v1.3.0 基线（当前版本；v1.2.1 维护基线已完成）开始的近期实施顺序、
+源码依据和逐项验收见 [改进计划](os/docs/improvement-plan.md)。
 
 | 版本 | 主题 | 主要交付 |
 |---|---|---|
@@ -1133,8 +1136,8 @@ shell。这一版把"用户与 OS 的交互"补齐——常用操作在 osh 内
 | v1.1.8 | procfs | /proc 只读回归 |
 | v1.1.9 | 债务清理 | 遗留标记回收、压力门 |
 | v1.2.0 | 线程与作业控制 | clone、pthread、进程组、Ctrl-C（**已落地 2026-10-28**） |
-| v1.2.1 | 维护基线 | 交互盘/测试盘隔离、串口标记校验、clean/文档契约（**已落地 2026-12-03**） |
-| v1.3.0 | 网络入门 | 网卡驱动 + 最小 UDP |
+| v1.2.1 | 维护基线 | 交互盘/测试盘隔离、串口标记校验、syscall 文档门、clean/文档契约（**已落地 2026-12-03；2026-12-09 复查补正**） |
+| v1.3.0 | 网络入门 | e1000 + ARP/IPv4/ICMP/UDP + socket/ping/nc（**已落地 2026-12-11**） |
 | v1.4.0 | TCP 与 socket | TCP 子集、socket VFS 化 |
 | v1.5.0 | 存储深化 | page cache、sync/fsync |
 | v1.6.0 | 多用户完整化 | /etc/group、chgrp、umask |
@@ -1220,21 +1223,43 @@ test_shell 若干项）。
 - **收版前性能二轮（2026-11-02，已落地）**：lib 拷贝宽化
   （rep movsq/stosq）、目录枚举 foreach 单遍（原 readdir(i) 逐项
   重扫，O(N²)）、FAT32 链尾缓存 O(1) 追加 + 整簇直读直写、fork
-  单次 CR3 重载、TLB shootdown 范围邮箱（munmap/brk 整段一次
-  广播）、exit 销毁单遍（swap 槽并入页表遍历释放）、pmm ctz/
+  单次 CR3 重载、TLB shootdown 范围邮箱（v1.2.1 改为 64 项环形队列；
+  munmap/brk 整段一次广播）、exit 销毁单遍（swap 槽并入页表遍历释放）、pmm ctz/
   next-fit 与 heap O(1) 空闲计数、ATA rep 串指令；顺带修复 unmap
   不清 stale swap 标记（brk 缩后再 grown 同页会串读他人槽内容）
   ——v1.5.0 的 page cache 仍是读放大的大头，本轮不替代它
 
-### v1.3.0 —— 网络栈入门（延伸方向第一条兑现）
+### v1.2.1 —— 维护基线（2026-12-03 落地；2026-12-09 复查补正）
 
-- QEMU e1000（或 virtio-net）驱动：MMIO + DMA 环缓冲，
-  统一驱动模型注册为 netif
-- **最小 UDP**：socket(2)/bind/sendto/recvfrom/close 六调用；
-  校验_and 直通（不做分片）
-- 工具：`ping`（ICMP echo）+ `nc`（UDP 回环演示）
-- 验收：QEMU user-net 下 ping 通网关；nc 环回收发一致；
-  中断路径不破坏既有锁序（NAPI 风格下半部留 v1.4）
+- **磁盘隔离**：`test`/`test_shell.py` 使用一次性盘；`build`/`run` 保留
+  `build/novix-hd.img`；`clean` 保留交互盘；`image` 显式重建（清空账户）。
+- **门禁可信度**：`test` 校验退出码、`GATES-OK`/`NOVIX-BOOT-OK`、
+  零失败汇总和在线 CPU 数；`verify` 串跑双核/单核/shell，并带
+  `check_syscalls.py`（52/52）。
+- **安全与正确性**：sigreturn 帧校验；信号帧预缺页；TLB shootdown
+  64 项环形队列；共享 mm 的 COW 同页广播（`smp_shared_mm`）；#DF
+  使用 IST1；setuid/ATA/osh fd 小修。
+- 验收：双核 53/53、单核 52/52、shell 126/126，0 告警 / 0 panic。
+
+### v1.3.0 —— 网络栈入门（延伸方向第一条兑现；**已落地 2026-12-11**）
+
+- **交付**：PCI CF8/CFC 扫描 → e1000（8086:100E）复位/EEPROM MAC/
+  CTRL.SLU 建链；8 项 TX/RX DMA 环；ARP + IPv4（不分片）+ ICMP echo +
+  UDP；`netd` 内核线程轮询收包。BAR0 复用 boot.S 的 [3 GiB, 4 GiB)
+  恒等映射，无新映射接口。
+- **系统调用**：SOCKET(53)/BIND(54)/SENDTO(55)/RECVFROM(56)/
+  PING(57)——原计划写"六调用"，实际是五个名称（close 复用 13）。
+  socket 是普通 fd；sendto/recvfrom 五参数走 rdi/rsi/rdx/r10/r8；
+  ARP 未解析返回 -2，由 ulib 重试。
+- **工具**：`ping`（ICMP echo，默认网关 10.0.2.2）+ `nc`（UDP 回环
+  自检 + 单发收发）。
+- **验收（实测）**：双核 60/60、单核 60/60、**无网卡 60/60**（网络项
+  skip 不 fail）、shell 131/131、syscall 57/57。QEMU user-net 下
+  `ping 10.0.2.2` 收到回包，`nc` 打印 `NC-ECHO-OK`。
+- **相对原计划的偏差（如实记录）**：v1.3 使用轮询而不是 RX 中断
+  （中断/NAPI 下半部移入 v1.4）；未注册到 v0.8 的 driver netif
+  抽象（直接由 net.c 持有设备，driver 模型接入随 v1.4 socket VFS 化
+  一起做）；UDP 发送校验和置 0。
 
 ### v1.4.0 —— TCP 与 socket 完整化
 

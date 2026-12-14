@@ -1,9 +1,9 @@
-# Novix 系统调用参考（v1.2.1）
+# Novix 系统调用参考（v1.3.0）
 
 对标原内核模块的 `docs/api.md`。编号在 `kernel/include/syscall.h`
 定义、`kernel/syscall.c syscall_dispatch` 分发、`user/ulib.c` 封装。
-入口统一为 `int 0x80`，参数走 `rdi/rsi/rdx`，返回值在 `rax`
-（long，-1 表示失败）。CI 校验本表与头文件一致。
+入口统一为 `int 0x80`，参数走 `rdi/rsi/rdx`（五参数调用追加
+`r10/r8`），返回值在 `rax`（long，-1 表示失败）。CI 校验本表与头文件一致。
 
 | 编号 | 名称 | rdi / rsi / rdx | 返回 | 备注 |
 |---:|---|---|---|---|
@@ -28,7 +28,7 @@
 | 19 | SBRK | 增量 | 旧 break | |
 | 20 | KILL | pid / sig | 0 | |
 | 21 | SIGACTION | sig / handler / restorer | 0 | |
-| 22 | SIGRETURN | — | — | 信号栈帧在用户栈上 |
+| 22 | SIGRETURN | — | — | 从用户栈帧恢复上下文；v1.2.1 起校验 cs/ss/rip/rsp，清理 IOPL/NT/VM/RF/TF，拒绝伪造内核帧 |
 | 23 | PIPE | int fds[2] | 0 | 环形缓冲 + EOF/EPIPE |
 | 24 | SIGPROCMASK | how / set* / oldset* | 0 | |
 | 25 | MMAP | len | va | 匿名；内核选地址 |
@@ -59,6 +59,11 @@
 | 50 | CLONE | flags / usp | tid | v1.2.0：线程。flags 必须恰为 CLONE_VM(0x100)，usp 为 ulib 跳板备好的新栈顶；父得 tid，子帧 rax=0。mm 引用共享（struct mm.refs）；共享 mm 上 exec 被拒；信号处理表为 clone 时快照（POSIX 共享表的偏差，见 DESIGN） |
 | 51 | SETPGID | pid(0=自身) / pgid(0=自立组) | 0 | v1.2.0：仅可设自己或自己的孩子；新组须为目标自身 pid 或已存在的组（教学版无会话概念，不做 exec 后 EACCES） |
 | 52 | GETPGRP | — | pgid | v1.2.0：调用者的进程组——Ctrl-C 路由的钥匙 |
+| 53 | SOCKET | domain / type / proto | fd | v1.3.0：仅 AF_INET(2)/SOCK_DGRAM(2)/0；socket 是普通 fd，close(2) 释放 |
+| 54 | BIND | fd / port | 0 | v1.3.0：端口冲突拒绝；未 bind 的 socket 首次 sendto 自动取 49152+ 临时端口 |
+| 55 | SENDTO | fd / buf / len / r10=sockaddr* / r8=8 | 字节数 | v1.3.0：sockaddr 为 8 字节（u32 地址 + u16 端口，均主机序）；目标为本机地址时直接回环入队；ARP 未解析返回 -2，ulib 重试 |
+| 56 | RECVFROM | fd / buf / len / r10=sockaddr* / r8=8 | 字节数 | v1.3.0：队列空时睡一 tick 返回 -2（ulib 循环 = 阻塞读）；sockaddr 回填来源地址/端口（可为 0） |
+| 57 | PING | ip / timeout_ms | rtt ms | v1.3.0：ICMP echo；本机/127.0.0.1 直接回环；ARP 未解析返回 -2；超时/无网卡 -1；timeout 上限 10 s |
 
 ## ABI 约定
 

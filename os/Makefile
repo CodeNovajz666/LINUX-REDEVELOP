@@ -3,7 +3,7 @@
 
 PYTHON ?= python
 
-.PHONY: all image run test test1 verify shell clean
+.PHONY: all image run test test1 test-nonet verify shell clean
 
 all:
 	$(PYTHON) build.py
@@ -19,6 +19,9 @@ test:
 
 test1:
 	$(PYTHON) build.py test -smp 1
+
+test-nonet:
+	$(PYTHON) build.py test -nonet
 
 verify:
 	$(PYTHON) build.py verify

@@ -1,6 +1,11 @@
 # Novix — a real OS, grown out of a kernel module
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
+
+**At a glance:** 57 syscalls · 60/60 kernel gates (incl. the no-NIC boot) ·
+131 shell checks · 4-level paging · 2-CPU SMP · e1000 + UDP/ICMP · GPLv3
 
 **Novix is inspired by Linux's PCB (Process Control Block) model of
 process management**, and is developed on top of that foundation. This
@@ -18,8 +23,32 @@ thing.
   /  |/ / __ `/ __ \/ /
  / /|  / /_/ / /_/ /  \
 /_/ |_/\__,_/\____/_/\_\
-Novix 1.2.1 -- a real OS, grown out of a kernel module
+Novix 1.3.0 -- a real OS, grown out of a kernel module
 ```
+
+## What's new in 1.3.0
+
+- **A NIC driver.** PCI CF8/CFC scan finds the e1000 (8086:100E); BAR0
+  reuses the [3 GiB, 4 GiB) identity map boot.S already builds. Reset,
+  EEPROM MAC, CTRL.SLU link-up, 8-entry TX/RX DMA rings; a `netd` kernel
+  thread polls the RX ring (no RX interrupt in v1.3 — the interrupt/NAPI
+  split is v1.4 work).
+- **A minimal stack.** ARP request/reply + cache, IPv4 (no
+  fragmentation, no options), ICMP echo, UDP send/receive; UDP aimed at
+  our own address loops back without touching the wire.
+- **socket syscalls.** SOCKET(53)/BIND(54)/SENDTO(55)/RECVFROM(56)/
+  PING(57). A socket is an ordinary fd (`close(2)` releases it);
+  sendto/recvfrom carry five arguments in `rdi/rsi/rdx/r10/r8`; an
+  unresolved ARP returns -2 and ulib retries.
+- **Tools.** `/bin/ping` (ICMP echo, default gateway 10.0.2.2) and
+  `/bin/nc` (UDP loopback self-test + one-shot send/receive).
+- **No NIC is a normal boot.** `net_init()` reports `network disabled`,
+  gate K prints `skipped` for the hardware cases instead of failing, and
+  `test -nonet` boots with `-nic none` to prove the fallback.
+- **Version alignment.** The boot banner, `uname`, getty, GRUB and the
+  docs all report 1.3.0.
+
+See [CHANGELOG.md](CHANGELOG.md) for the full list.
 
 ## What actually works
 
@@ -30,9 +59,10 @@ Novix 1.2.1 -- a real OS, grown out of a kernel module
 | Interrupts | ✅ | IDT64 gates, IOAPIC/LAPIC delivery (8259 parked), LAPIC timer as per-core preemption source (PIT stays as the BSP calibration base) |
 | Memory | ✅ | Bitmap physical allocator with page refcounts, free-list kernel heap, **four-level page tables (a Rust module)**, demand paging (FILE/ANON/swap-in fault paths), copy-on-write `fork`, clock-algorithm swap driven by a kswapd kernel thread, anonymous `mmap`/`munmap` |
 | Multitasking | ✅ | Preemptive on every core; one global runqueue under `sched_lock`; 5 policies (PRIORITY / RR / FCFS / EDF / RMS) switchable at runtime; aging anti-starvation; sleep/wait/zombie states |
-| User space | ✅ | ring3 ELF64 loader, per-process address spaces, `sbrk` heap + user-space malloc/free, `int 0x80` syscalls (52, incl. `dup2`/`getdents`/`unlink`/`datetime`/`rename`/`rmdir`/`setreuid`/`setregid`/`access`), NULL-terminated `argv`/`envp` vectors on the user stack (argc/envc derived by the kernel), `waitpid`/zombie reaping, orphan reparenting |
+| User space | ✅ | ring3 ELF64 loader, per-process address spaces, `sbrk` heap + user-space malloc/free, `int 0x80` syscalls (57, incl. `dup2`/`getdents`/`unlink`/`datetime`/`rename`/`rmdir`/`setreuid`/`setregid`/`access`/`socket`/`bind`/`sendto`/`recvfrom`/`ping`), NULL-terminated `argv`/`envp` vectors on the user stack (argc/envc derived by the kernel), `waitpid`/zombie reaping, orphan reparenting |
 | IPC & signals | ✅ | signals 1..31 (catch / block / sigreturn trampoline, SIGKILL unblockable), pipes (ring buffer + EOF/EPIPE), process groups + **Ctrl+C → SIGINT to the foreground job's group** (v1.2.0: osh jobs survive it, background and shell alike) |
-| File system | ✅ | VFS (inode/file/file_operations split), ramfs, devfs (`/dev/console`, `/dev/null`), read-only **procfs** at `/proc` (v1.1.8: `uptime`/`version`/`meminfo`/`cpuinfo`, regenerated per read), mount table (shadowing + readdir merge), **FAT32 persistent root** (LFN read+write) booted via `root=/dev/hd0`, per-task fd table + per-task cwd, initrd-packed `/bin` (53 programs) |
+| File system | ✅ | VFS (inode/file/file_operations split), ramfs, devfs (`/dev/console`, `/dev/null`), read-only **procfs** at `/proc` (v1.1.8: `uptime`/`version`/`meminfo`/`cpuinfo`, regenerated per read), mount table (shadowing + readdir merge), **FAT32 persistent root** (LFN read+write) booted via `root=/dev/hd0`, per-task fd table + per-task cwd, initrd-packed `/bin` (55 programs) |
+| Network (v1.3.0) | ✅ | PCI scan + e1000 (82540EM, MMIO + DMA rings), ARP cache, IPv4, ICMP echo, UDP; `netd` polls for RX; UDP sockets ride the fd table; `/bin/ping` and `/bin/nc`; a NIC-less boot is normal (loopback still works) |
 | Storage, drivers & clock (v0.8.0) | ✅ | ATA PIO disk (IDENTIFY, LBA28, MBR partitions, FLUSH CACHE), unified driver model (probe → init → `/dev` registry: console/null/zero/hd0), CMOS RTC wall clock + `date`; the power-cycle test re-mounts the disk in a fresh instance to prove data reached the platter |
 | Users & login (v0.9.0) | ✅ | (euid, egid, ruid, rgid) identity in the PCB (fork inherits, exec keeps, v1.1.7), POSIX owner/group/world permission checks in the VFS (root bypass, `access(2)` judges by the *real* ids), boot-time permission fixup for FAT32, SUID exec (`/bin/passwd` is the one SUID binary), the login chain init→getty→login→osh driven by `/etc/inittab` (respawn on logout), **PBKDF2-HMAC-SHA256** `/etc/passwd`+`/etc/shadow` password verification (v1.1.3; legacy hashes upgrade on the next successful login) with terminal echo off via TCGETS/TCSETS ioctl, `id`/`whoami`/`who`/`passwd`/`useradd` commands; password changes survive poweroff on the FAT32 disk |
 | Out-of-box registration (v1.0.0) | ✅ | the disk image ships **zero accounts**; getty detects the empty `/etc/passwd` and runs the two-step wizard instead of login — set the root password, then create the first user (uid ≥ 100, empty name = root-only system). Credentials are created by the first person to boot the machine, survive poweroff on the FAT32 disk, and the wizard never runs again |
@@ -49,9 +79,9 @@ Novix 1.2.1 -- a real OS, grown out of a kernel module
 | Full identity (v1.1.7) | ✅ | (euid, egid, ruid, rgid) split, `setreuid`/`setregid` (47/48) and `access` (49); POSIX setuid/setgid drop-and-regain rules, so a SUID program can shed privilege and ask "can the *real* caller do this?" |
 | procfs (v1.1.8) | ✅ | read-only synthetic `/proc` with `uptime`, `version`, `meminfo`, `cpuinfo`, generated live on every read; no write path at all — the original module's fake `/proc/procman` made real |
 | Threads & job control (v1.2.0) | ✅ | `clone(2)` with `CLONE_VM` — threads share one reference-counted (mm, page_dir) pair, each with its own kernel stack; a per-mm lock makes shared-CR3 faults/sbrk/kswapd safe on SMP; minimal **pthread** in ulib (`create`/`join`/`exit`/`mutex`, `/bin/thread_hello` shows two threads on two cpus at once); `setpgid`/`getpgrp` (51/52); osh jobs each run in one process group and the console foreground group (ioctl `TCSETPGRP`) is what Ctrl-C SIGINTs — foreground job dies (status 130), background jobs and the prompt survive |
-| Kernel fast paths (v1.2.0 perf round) | ✅ | word-wide `memcpy`/`memset`/`memmove` (`rep movsq`/`stosq`), `rep insw`/`outsw` ATA PIO, single-pass directory enumeration (`vfs_dir_foreach` — a listing used to cost one full directory re-scan per entry, O(entries²) on FAT), FAT32 O(1) appends via a chain-tail cache plus whole-cluster I/O straight to the caller buffer (no bounce copy, no read-modify-write for full clusters), one CR3 reload per `fork` instead of per-page `invlpg`, a ranged TLB-shootdown mailbox (one broadcast per region, full flush when wide), O(1) `pmm` bit-scan + heap free counter, and a one-pass exit teardown that frees swap slots inside the page-table walk |
+| Kernel fast paths (v1.2.0 perf round) | ✅ | word-wide `memcpy`/`memset`/`memmove` (`rep movsq`/`stosq`), `rep insw`/`outsw` ATA PIO, single-pass directory enumeration (`vfs_dir_foreach` — a listing used to cost one full directory re-scan per entry, O(entries²) on FAT), FAT32 O(1) appends via a chain-tail cache plus whole-cluster I/O straight to the caller buffer (no bounce copy, no read-modify-write for full clusters), one CR3 reload per `fork` instead of per-page `invlpg`, a 64-entry ranged TLB-shootdown ring (one broadcast per region; a lagging CPU full-flushes instead of losing a range), O(1) `pmm` bit-scan + heap free counter, and a one-pass exit teardown that frees swap slots inside the page-table walk |
 | init & userspace infra (v1.0.0) | ✅ | `/bin/init` reads `/etc/init` (one-shot lines + one supervised `respawn` service, SysV rule), `/etc/motd` after login, `echo`/`grep` in /bin; ISO build target (`build.py iso`, grub multiboot menu, host-tool gated); docs set: `docs/syscall.md` (52 entries, CI-checked against the header), `docs/driver-writer-guide.md`, `docs/DESIGN.en.md` |
-| Testing | ✅ | 53 kernel self-tests on 2 CPUs, 52 on 1 CPU (the shared-address-space test requires two online cores) + 126/126 automated shell checks over three live sessions: kernel-shell regression, first-boot registration + login/scripting/toolbox smoke test, persistence of the registered accounts across poweroff |
+| Testing | ✅ | 60 kernel self-tests on 2 CPUs, 60 on 1 CPU, and 60 on a NIC-less boot (the network-hardware cases skip honestly) + 131/131 automated shell checks over three live sessions: kernel-shell regression, first-boot registration + login/scripting/toolbox/network smoke test, persistence of the registered accounts across poweroff |
 
 Tests verify observable behavior, not print statements: scheduling
 *order* under four policies, cross-CPU execution proofs (six threads
@@ -60,9 +90,11 @@ always observe its own pid through `%gs`), a 100,000-op spinlock
 contention counter that must be exact, fork/COW isolation and page
 accounting, signal catch/mask round trips, pipe data integrity, and a
 forced-watermark swap round trip whose TLB-shootdown IPI count is
-asserted, and a FAT32 write/read/unlink round trip whose power-cycle
-proof re-mounts the same disk in a fresh instance — RAM state cannot
-cheat a remount.
+asserted, a FAT32 write/read/unlink round trip whose power-cycle proof
+re-mounts the same disk in a fresh instance — RAM state cannot cheat a
+remount — and, on the network side, the checksum, UDP loopback, the full
+socket-fd path, plus real ARP and ICMP echo replies from QEMU's user-net
+gateway.
 
 ## Quick start
 
@@ -76,18 +108,22 @@ cd os
 
 python build.py              # build kernel + user programs (keeps the interactive disk)
 python build.py image        # rebuild the interactive FAT32 disk too (wipes accounts)
-python build.py test         # headless self-test: 53 tests, 2 CPUs; serial markers checked
-python build.py test -smp 1  # single-CPU regression run (52 tests)
-python build.py verify       # full matrix: 2-CPU, 1-CPU and the 126-check shell suite
+python build.py test         # headless self-test: 60 tests, 2 CPUs; serial markers checked
+python build.py test -smp 1  # single-CPU regression run (60 tests)
+python build.py test -nonet  # NIC-less boot fallback (-nic none, 60 tests)
+python build.py verify       # full matrix: 2-CPU, 1-CPU, no-NIC and the 131-check shell suite
 python build.py run          # interactive: boot into the login world (getty)
-python tools/test_shell.py   # 126 automated checks over three live serial sessions
+python tools/test_shell.py   # 131 automated checks over three live serial sessions
                              # (NOVIX_QEMU_TRACE=1 also keeps a QEMU instruction trace)
 python build.py iso          # novix.iso via grub-mkrescue (needs grub-pc-bin + xorriso)
 ```
 
 `build.py test` and `tools/test_shell.py` use their own throw-away disks
 (`build/test-hd.img`, `build/shell-hd.img`); only `python build.py image`
-rewrites the interactive `build/novix-hd.img`.
+rewrites the interactive `build/novix-hd.img`. If that disk is older than
+the user-space sources, `python build.py run` refuses to boot (a new
+kernel would meet an old `/bin`: wrong `uname`/motd, missing tools).
+Rebuild with `image`, or pass `-allow-stale` to boot it anyway.
 
 The image ships **no accounts**. The first boot drops into a two-step
 registration wizard: set the root password, then create your user
@@ -115,24 +151,84 @@ Retype new password:
 register: account 'ktest' created (uid 100, home /home/ktest)
 
 Registration complete. Please log in.
-Novix 1.2.1 (tty1) -- authorized users only
+Novix 1.3.0 (tty1) -- authorized users only
 
 login: ktest
 Password:
-Novix 1.2.1 -- a real OS, grown out of a kernel module
+Novix 1.3.0 -- a real OS, grown out of a kernel module
 osh: pipelines a|b, redirects a>b a>>b a<b, jobs a&, $VAR $?
 ktest@novix:/home/ktest$ id
 uid=100(ktest) gid=100(ktest)
 ktest@novix:/home/ktest$ cat /etc/motd | grep Novix > /tmp/x
 ktest@novix:/home/ktest$ cat /tmp/x
-Novix 1.2.1 -- a real OS, grown out of a kernel module
+Novix 1.3.0 -- a real OS, grown out of a kernel module
+ktest@novix:/home/ktest$ nc
+nc: sent 12 bytes to 127.0.0.1:7000 ('novix-nc-13')
+nc: reply from 10.0.2.15:7000 'novix-nc-13'
+NC-ECHO-OK
+ktest@novix:/home/ktest$ ping 10.0.2.2 2
+PING 10.0.2.2: 40 data bytes
+40 bytes from 10.0.2.2: seq=1 time=0 ms
+40 bytes from 10.0.2.2: seq=2 time=0 ms
+--- 10.0.2.2 ping statistics ---
+2 packets transmitted, 2 received, 0% loss
 ktest@novix:/home/ktest$ hello &
 [1] pid 12
 ktest@novix:/home/ktest$ wait
 ktest@novix:/home/ktest$ logout
-Novix 1.2.1 (tty1) -- authorized users only
+Novix 1.3.0 (tty1) -- authorized users only
 login:
 ```
+
+## Try it in 60 seconds
+
+```bash
+cd os
+python build.py run
+```
+
+Register root and a user at the prompts, then type:
+
+```text
+cat /etc/motd | grep Novix > /tmp/x
+cat /tmp/x
+ls /bin | head
+cpus
+hello &
+jobs
+wait
+cat /proc/meminfo
+nc
+ping 10.0.2.2 2
+sleep 30
+```
+
+Press `Ctrl+C` while `sleep 30` runs: only the foreground job dies
+(status 130), while the shell prompt and any background jobs survive.
+Type `poweroff` to shut the guest down cleanly. If QEMU itself is stuck,
+use its serial escape: press `Ctrl+A`, release, then press `X`.
+
+## Diagnostics & gates
+
+All gates run from `os/` and need no host test framework:
+
+| Gate | Command | Scope |
+|---|---|---|
+| Kernel, 2 CPUs | `python build.py test` | 60 self-tests: PMM/heap, paging/COW/swap, scheduler, signals, pipes, VMA, SMP/TLB, FAT/ATA, identity, osh plumbing, shared-mm COW visibility, network (checksum/UDP loopback/socket fd/e1000/ARP/ICMP) |
+| Kernel, 1 CPU | `python build.py test -smp 1` | 60 self-tests; the shared-mm test is skipped by design |
+| Kernel, no NIC | `python build.py test -nonet` | 60 self-tests; e1000/ARP/gateway-ICMP print `skipped`, loopback + self-ping still pass |
+| Shell, 3 sessions | `python tools/test_shell.py` | 131 checks: kernel-shell battery, first-boot registration + login/scripting/toolbox/network, password persistence across poweroff |
+| Everything | `python build.py verify` | the three kernel gates (2-CPU/1-CPU/no-NIC) and the shell suite in order; non-zero if any stage fails |
+
+A kernel pass requires all of: QEMU exit code 1, `NOVIX-BOOT-OK`,
+`GATES-OK`, `KTEST SUMMARY: N/N passed, 0 failed`, and the expected
+online CPU count. On failure the serial tail is printed and the full log
+stays in `build/serial.log`. `NOVIX_QEMU_TRACE=1` additionally keeps a
+QEMU instruction trace; a guest death preserves `build/crash_dump.log`.
+
+These counts are local, reproducible validation -- not an external
+score. `python build.py verify` also runs the syscall-reference check
+(`tools/check_syscalls.py`) before the three serial gates.
 
 ## Repository layout
 
@@ -147,6 +243,7 @@ os/                     ← the real OS (Novix)
 │   ├── fs/             VFS core, path resolution + mount table, ramfs,
 │   │                   devfs, procfs (v1.1.8), pipes, FAT32 (LFN read+write)
 │   ├── drivers/        unified driver model, ATA PIO disk, CMOS RTC
+│   ├── net/            PCI scan, e1000, ARP/IPv4/ICMP/UDP, UDP sockets (v1.3.0)
 │   └── paging.rs       four-level page tables — the Rust module
 ├── user/               ring3 programs: crt0, ulib (malloc/printf/syscalls),
 │                       hello, spawner, forker, forkacct, execer,
@@ -156,8 +253,9 @@ os/                     ← the real OS (Novix)
 │                       the file/system toolbox (ls, pwd, rm, cp, mv, mkdir,
 │                       rmdir, date, sleep, uname, clear, env) and the text
 │                       toolbox (wc, head, tail, which, find, cut), plus the
-│                       scripting tools (echo, grep, init, iotest) and the
-│                       thread programs (thread_hello, threadmix, smpvm)
+│                       scripting tools (echo, grep, init, iotest), the
+│                       thread programs (thread_hello, threadmix, smpvm) and
+│                       the network tools (ping, nc, v1.3.0)
 ├── tools/              build helpers: ramfs image packer, FAT32 image
 │                       maker, shell test driver, syscall-doc checker,
 │                       ELF/symbol inspectors
@@ -165,7 +263,7 @@ os/                     ← the real OS (Novix)
 │                       ELF64 loading probe that chose Multiboot1 + a.out-kludge
 ├── docs/DESIGN.md      architecture document (Chinese)
 ├── docs/DESIGN.en.md   architecture document (English edition)
-├── docs/syscall.md     the 52-entry syscall reference (CI-checked)
+├── docs/syscall.md     the 57-entry syscall reference (CI-checked)
 ├── docs/driver-writer-guide.md   how to add a /dev driver
 ├── grub.cfg            GRUB menu staged into novix.iso by `build.py iso`
 ├── build.py            build / run / test / iso / clean (-smp N)
@@ -241,23 +339,67 @@ production OS such as Linux, substantial gaps remain. They are listed
 here honestly (the same spirit that removed the original module's fake
 subsystems rather than keeping them):
 
-| Area | Real OS (e.g. Linux) | Novix 1.2.1 today |
+| Area | Real OS (e.g. Linux) | Novix 1.3.0 today |
 |---|---|---|
 | Process creation | `fork()`/`exec()`/COW, threads | fork/exec/COW **and threads** (v1.2.0: `clone(CLONE_VM)` with a reference-counted shared address space, per-mm fault/brk locking, ulib pthread create/join/mutex/exit) — no CLONE_FILES/CLONE_SIGHAND granular sharing |
 | File system | VFS + persistent file systems (ext4, FAT…) | VFS/ramfs/devfs/**procfs** + **FAT32 persistent root** (LFN, power-cycle tested); `rename(2)`/`rmdir(2)` done (empty-directory rmdir only), no `mkdir -p`-style recursive helpers, no fsck; permission bits enforced (owner/group/world + root bypass) but only fixable at boot (FAT stores no Unix bits) |
 | Virtual memory | demand paging, COW, swapping, `mmap`, `brk` | demand paging / COW / swap / anon-mmap / 32 KiB guarded user stack done; no reverse mappings, no file-backed mmap, no THP |
-| IPC & signals | signals, pipes, shared memory, sockets | signals + pipes done; no shm/sockets |
+| IPC & signals | signals, pipes, shared memory, sockets | signals + pipes + **UDP sockets** (v1.3.0, a socket is an ordinary fd); no shm/TCP |
 | SMP & locking | per-CPU runqueues, RCU, preemptible kernel | one global runqueue (fine at this scale); spinlocks only; kernel not preemptible in the strict sense |
-| Device drivers | unified driver model, disk, network, USB, GPU | VGA text, COM1, PS/2, PIT/LAPIC, ATA disk, RTC behind one unified driver model (/dev registry); no network/USB/GPU |
-| Syscalls | 300+ | 52 |
+| Device drivers | unified driver model, disk, network, USB, GPU | VGA text, COM1, PS/2, PIT/LAPIC, ATA disk, RTC, **e1000 NIC** (v1.3.0, polled) behind one unified driver model (/dev registry); no USB/GPU |
+| Syscalls | 300+ | 57 |
 | Security | users, permissions, capabilities, LSM, ASLR | users & login done ((euid,egid,ruid,rgid), SUID exec, POSIX permission checks incl. `access(2)`, PBKDF2-HMAC-SHA256 login chain); no capabilities/LSM/ASLR |
 | Platform | UEFI/ACPI, real hardware | QEMU `-kernel` is the tested path; `build.py iso` emits a GRUB multiboot ISO (host-tool gated, untested on bare metal); `poweroff` relies on the isa-debug-exit device |
-| Network | full TCP/IP stack | none |
+| Network | full TCP/IP stack | ARP/IPv4/ICMP/UDP + e1000 (v1.3.0); no fragmentation, no TCP, no DHCP/DNS, RX is a 10 ms poll rather than an interrupt |
 | Time | HPET/RTC wall clock, timezones | monotonic per-core tick + RTC wall clock (`date`, local time); no timezones |
 
-These gaps are exactly what the roadmap is about: 1.3-1.4 (TCP/IP),
-2.0 (the architectural break). procfs landed in 1.1.8, threads and
-job control in 1.2.0. See `ROADMAP.md`.
+These gaps are exactly what the roadmap is about: 1.4 (TCP and the
+socket-VFS merge), 2.0 (the architectural break). procfs landed in 1.1.8,
+threads and job control in 1.2.0, and the network bite (e1000 + UDP) in
+1.3.0. See `ROADMAP.md`.
+
+## Capacity & hard limits
+
+| Resource | Limit |
+|---|---|
+| CPUs | 4 (`SMP_MAX`; the test matrix runs 2 and 1) |
+| Physical RAM | 128 MiB (QEMU `-m 128M`) |
+| Tasks | 64 slots total, including idle and threads |
+| Open files per task | 16 (`TASK_MAX_FD`) |
+| Kernel stack | 16 KiB per task |
+| User stack | 8 pages (32 KiB) with an unmapped guard below |
+| argv / envp | 8 / 16 entries |
+| Pipe buffer | 4 KiB per pipe |
+| Swap | 1024 slots (4 MiB) |
+| FAT32 disk | 64 MiB, LFN read + write |
+| Syscalls | 57 |
+| Signals | 1..31 |
+| User programs | 55 |
+| UDP sockets | 8 (4-deep RX queue each, 512-byte datagrams) |
+| Network address | static 10.0.2.15/24, gateway 10.0.2.2 (QEMU user-net) |
+
+Limits worth knowing before extending it:
+
+- one global runqueue; the kernel is not preemptible and has no RCU;
+- no file-backed mmap, reverse mappings, ASLR or SMEP/NX;
+- FAT stores no Unix permission bits (a boot-time fixup rebuilds them);
+- QEMU `-kernel` is the tested path; `build.py iso` is host-tool gated
+  and untested on bare metal; `poweroff` relies on `isa-debug-exit`.
+
+## Read next
+
+If you are new to the code, read in this order:
+
+1. [DESIGN.en.md](os/docs/DESIGN.en.md) — architecture, address-space
+   contract and SMP invariants.
+2. [syscall.md](os/docs/syscall.md) — the 57-entry ABI (CI-checked
+   against the header).
+3. [driver-writer-guide.md](os/docs/driver-writer-guide.md) — adding a
+   `/dev` driver.
+4. [ROADMAP.md](ROADMAP.md) and [CHANGELOG.md](CHANGELOG.md) — what is
+   planned and what changed.
+5. [improvement-plan.md](os/docs/improvement-plan.md) — the v1.3 → v1.4
+   execution plan and remaining debt.
 
 ## License
 

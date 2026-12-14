@@ -24,6 +24,7 @@
 #include "shell.h"
 #include "elf.h"
 #include "mm.h"
+#include "net.h"
 #include "lib.h"
 
 bool g_interactive;
@@ -165,6 +166,23 @@ static bool gate_j(void) {
     return true;
 }
 
+/* K (v1.3.0): the network bite. Loopback/checksum/socket-fd cases always
+ * run; the e1000/ARP/ICMP cases skip honestly when no NIC answered the
+ * PCI scan. The pmm snapshot is valid here: the suite allocates no
+ * frames (netd and the rings were sized at boot). */
+static bool gate_k(void) {
+    uint32_t free0 = pmm_free_pages();
+    if (ktest_run_net() != 0) return false;
+    if (pmm_free_pages() != free0) {
+        kprintf("gate K: %u pages leaked by the net suite\n",
+                free0 - pmm_free_pages());
+        return false;
+    }
+    kprintf("gate K: network suite green (nic %s)\n",
+            net_present() ? "present" : "absent");
+    return true;
+}
+
 /* ---- v0.9.0: boot-time permission fixup ----
  * FAT32 carries no Unix bits, so the inode cache's 0644/0755 defaults are
  * corrected once at boot: everything in /bin becomes executable (passwd
@@ -295,6 +313,7 @@ static void init_main(void *arg) {
     ok = gate_h() && ok;
     ok = gate_i() && ok;
     ok = gate_j() && ok;
+    ok = gate_k() && ok;             /* v1.3.0: network */
 
     kprintf("\n%s\n", ok ? "GATES-OK" : "GATES-FAILED");
 
@@ -374,6 +393,10 @@ void kmain(uint32_t magic, struct multiboot_info *mbi) {
      * wired (console/null/zero always, hd0 when a disk answers IDENTIFY) */
     driver_init();
     driver_bus_init();
+    /* v1.3.0: probe the e1000 right after the bus. No card is a normal
+     * boot (the stack stays off, UDP loopback still works); the polled
+     * netd daemon is created after sched_init. */
+    net_init();
     devfs_init();                       /* /dev + publish every live device */
     ramfs_mkdir("/tmp");                /* scratch survives the root switch */
     ramfs_mkdir("/var");                /* v0.9.0: utmp home, survives too */
@@ -436,6 +459,7 @@ void kmain(uint32_t magic, struct multiboot_info *mbi) {
     if (!task_create_kernel("init", init_main, NULL, PRIO_MAX))
         panic("cannot create init task");
     swap_create_daemon();            /* v0.6.0: kswapd reclaim thread */
+    net_start();                     /* v1.3.0: the polled netd daemon */
     smp_start_aps();                 /* v0.7.0: APs up but parked at the gate */
 
     __asm__ volatile("sti");

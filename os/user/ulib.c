@@ -55,6 +55,12 @@
 #define SYS_CLONE       50
 #define SYS_SETPGID     51
 #define SYS_GETPGRP     52
+/* v1.3.0 -- network */
+#define SYS_SOCKET      53
+#define SYS_BIND        54
+#define SYS_SENDTO      55
+#define SYS_RECVFROM    56
+#define SYS_PING        57
 #define TCGETS          0
 #define TCSETS          1
 #define TCCLEAR         2
@@ -74,6 +80,23 @@ static inline long _sys3(long nr, long a, long b, long c) {
     __asm__ volatile("int $0x80"
                      : "=a"(ret)
                      : "a"(nr), "r"(rdi), "r"(rsi), "r"(rdx)
+                     : "memory");
+    return ret;
+}
+
+/* v1.3.0: five-argument calls. int 0x80 clobbers rcx, so the System V
+ * fourth argument rides r10 (and the fifth r8) -- exactly what the kernel
+ * entry saves into pt_regs. */
+static inline long _sys5(long nr, long a, long b, long c, long d, long e) {
+    long ret;
+    register long rdi __asm__("rdi") = a;
+    register long rsi __asm__("rsi") = b;
+    register long rdx __asm__("rdx") = c;
+    register long r10 __asm__("r10") = d;
+    register long r8  __asm__("r8")  = e;
+    __asm__ volatile("int $0x80"
+                     : "=a"(ret)
+                     : "a"(nr), "r"(rdi), "r"(rsi), "r"(rdx), "r"(r10), "r"(r8)
                      : "memory");
     return ret;
 }
@@ -286,6 +309,69 @@ int udatetime(char *buf, int len) {
 }
 int uclear(void) {
     return (int)_sys3(SYS_IOCTL, 1, TCCLEAR, 0);
+}
+
+/* ---- v1.3.0: network -- UDP sockets + ping ----
+ *
+ * The wire sockaddr is 8 bytes: the address as a host-order u32 (U_IP4
+ * packs 10.0.2.2 into 0x0A000202), then the port, both in host order --
+ * the kernel serializes them big-endian on the wire. ARP misses surface
+ * as the pipe-style retry marker (-2); the wrappers retry with a short
+ * sleep so user space sees ordinary blocking semantics. */
+int usocket(int domain, int type, int proto) {
+    return (int)_sys3(SYS_SOCKET, domain, type, proto);
+}
+int ubind(int fd, int port) {
+    return (int)_sys3(SYS_BIND, fd, port, 0);
+}
+
+static int net_retry_wait(int *budget) {
+    if (*budget <= 0) return 0;
+    (*budget)--;
+    usleep(10);
+    return 1;
+}
+
+int usendto(int fd, const void *buf, int len, const struct usockaddr *dst) {
+    int budget = 200;                          /* ~2 s of ARP resolution */
+    for (;;) {
+        long r = _sys5(SYS_SENDTO, fd, (long)buf, len, (long)dst, 8);
+        if (r != EAGAIN_RETRY) return (int)r;
+        if (!net_retry_wait(&budget)) return -1;
+    }
+}
+
+/* blocking receive: the kernel sleeps a tick and reports the retry marker
+ * when the queue is empty, so looping here is the Unix blocking read */
+int urecvfrom(int fd, void *buf, int len, struct usockaddr *src) {
+    for (;;) {
+        long r = _sys5(SYS_RECVFROM, fd, (long)buf, len, (long)src,
+                       src ? 8 : 0);
+        if (r != EAGAIN_RETRY) return (int)r;
+    }
+}
+
+/* timeout receive: same loop with an uptime deadline (ms < 0 = block) */
+int urecvfrom_timeout(int fd, void *buf, int len, struct usockaddr *src,
+                      int ms) {
+    unsigned long deadline = uuptime() + (unsigned long)(ms < 0 ? 0 : ms);
+    for (;;) {
+        long r = _sys5(SYS_RECVFROM, fd, (long)buf, len, (long)src,
+                       src ? 8 : 0);
+        if (r != EAGAIN_RETRY) return (int)r;
+        if (ms >= 0 && uuptime() >= deadline) return -1;
+    }
+}
+
+/* ICMP echo: milliseconds on success, -1 on timeout/no NIC; the ARP-
+ * pending marker is retried up to the caller's timeout budget */
+int uping(unsigned int ip, int timeout_ms) {
+    int budget = 200;
+    for (;;) {
+        long r = _sys3(SYS_PING, (long)ip, timeout_ms, 0);
+        if (r != EAGAIN_RETRY) return (int)r;
+        if (!net_retry_wait(&budget)) return -1;
+    }
 }
 
 /* terminal echo: TCGETS/TCSETS on fd 0. login turns echo off before the

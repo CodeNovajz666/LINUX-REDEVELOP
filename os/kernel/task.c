@@ -499,11 +499,19 @@ int task_exec(struct pt_regs *r, const char *path,
         return -1;                              /* old image still intact */
     }
 
-    /* swap address spaces */
-    mm_release(cur);                            /* old vmas, slots, page dir */
+    /* swap address spaces -- order matters: install the new CR3 BEFORE
+     * releasing the old directory. The kernel is executing on the old page
+     * tables here, and mm_release frees their frames; another CPU can reuse
+     * and zero a freed frame in the window, pulling the kernel low map out
+     * from under our own stack (intermittent exec triple fault: ring0 #PF
+     * -> #DF -> reset). sys_exec refuses shared mms, so this release is the
+     * last reference and tears the old directory down immediately. */
+    struct mm *old_mm = cur->mm;
+    uint64_t old_pd = cur->page_dir;
     cur->page_dir = pd;
     cur->mm = mm;
     paging_load_cr3(pd);
+    mm_release_pd(old_mm, old_pd);              /* old vmas, slots, page dir */
 
     /* the new image's addresses invalidate the old handlers and heap;
      * reset everything to defaults (POSIX exec semantics) */

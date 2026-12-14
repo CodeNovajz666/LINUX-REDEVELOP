@@ -117,6 +117,30 @@ int uclear(void);                       /* ioctl TCCLEAR on stdout */
 #define U_TC_ECHO 0x0008
 int uecho_set(int on);                       /* login: off before the password */
 
+/* ---- v1.3.0: network (UDP sockets + ping) ---- */
+
+#define U_AF_INET   2
+#define U_SOCK_DGRAM 2
+
+/* 8-byte wire sockaddr: host-order address, host-order port, 2 pad bytes */
+struct usockaddr {
+    unsigned int   addr;                     /* U_IP4(...) */
+    unsigned short port;
+    unsigned short pad;
+};
+
+#define U_IP4(a, b, c, d) \
+    (((unsigned int)(a) << 24) | ((unsigned int)(b) << 16) | \
+     ((unsigned int)(c) << 8) | (unsigned int)(d))
+
+int usocket(int domain, int type, int proto);
+int ubind(int fd, int port);
+int usendto(int fd, const void *buf, int len, const struct usockaddr *dst);
+int urecvfrom(int fd, void *buf, int len, struct usockaddr *src);   /* blocks */
+int urecvfrom_timeout(int fd, void *buf, int len, struct usockaddr *src,
+                      int ms);               /* -1 on timeout; ms<0 blocks */
+int uping(unsigned int ip, int timeout_ms);  /* rtt ms, -1 timeout/no NIC */
+
 /* the environment every exec carries (crt0 fills it from the initial
  * stack; empty after an exec with no envp -- v1.1.5) */
 extern char **environ;

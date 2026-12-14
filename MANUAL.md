@@ -37,25 +37,33 @@ python build.py test -smp 2
 # 门禁 2：内核自测单核回归
 python build.py test -smp 1
 
-# 门禁 3：串口自动化 shell 测试（三会话）
+# 门禁 3：无网卡启动回退（-nic none）
+python build.py test -nonet
+
+# 门禁 4：串口自动化 shell 测试（三会话）
 python tools/test_shell.py
 ```
 
-一键串跑（v1.2.1 统一入口，任一阶段失败即返回非零）：
+一键串跑（v1.3.0 统一入口，任一阶段失败即返回非零）：
 
 ```powershell
 python build.py verify
 ```
 
+该入口先运行 `tools/check_syscalls.py`（57/57），再串跑双核、单核、
+无网卡和三会话 shell 四道串口门禁。
+
 等价的手工串跑：
 
 ```powershell
-python build.py test -smp 2; python build.py test -smp 1; python tools/test_shell.py
+python build.py test -smp 2; python build.py test -smp 1; python build.py test -nonet; python tools/test_shell.py
 ```
 
 `build.py test` 与 `tools/test_shell.py` 使用独立的一次性磁盘
 （`build/test-hd.img`、`build/shell-hd.img`）；只有
 `python build.py image` 会重写交互盘 `build/novix-hd.img`（账户/文件丢失）。
+`build.py run` 发现交互盘比用户态源码旧时直接拒绝启动（exit 2），
+避免新内核配旧 `/bin`；确需保留旧盘时用 `run -allow-stale`。
 
 `Makefile` 等价封装（在 `os/` 下）：
 
@@ -63,12 +71,14 @@ python build.py test -smp 2; python build.py test -smp 1; python tools/test_shel
 |------|--------|
 | `make test` | `python build.py test -smp 2` |
 | `make test1` | `python build.py test -smp 1` |
+| `make test-nonet` | `python build.py test -nonet` |
 | `make shell` | `python tools/test_shell.py` |
 | `make verify` | `python build.py verify`（全套串跑） |
 | `make image` | `python build.py image`（重建交互盘，清空账户） |
 | `make run` | `python build.py run` |
 
-**当前基线（v1.2.1）**：门禁 1 = 53/53，门禁 2 = 52/52，门禁 3 = 126/126。
+**当前基线（v1.3.0）**：门禁 1 = 60/60，门禁 2 = 60/60，无网卡 = 60/60
+（网络硬件项如实 skip），门禁 4 = 131/131。
 
 ---
 
@@ -76,8 +86,8 @@ python build.py test -smp 2; python build.py test -smp 1; python tools/test_shel
 
 | 层 | 载体 | 规模 | 覆盖 |
 |----|------|------|------|
-| 一、内核自测 | `kernel/ktest.c`，由 `kmain` 驱动 | 双核 53 项，单核 52 项 | 内核机制：内存、调度、COW、信号、管道、VMA/swap、SMP、磁盘、身份、osh 管道、调试报告、用户工具箱 |
-| 二、串口自动化 | `tools/test_shell.py` 驱动 QEMU `-serial stdio` | 126 项 | 端到端：内核 shell 全量回归、首启注册、登录世界、脚本化 shell、osh 调试命令、交互工具箱（v1.1.0）、交互检索与行编辑（v1.1.1）、线程与作业控制（v1.2.0）、断电存续 |
+| 一、内核自测 | `kernel/ktest.c`，由 `kmain` 驱动 | 双核 60 项，单核 60 项，无网卡 60 项 | 内核机制：内存、调度、COW、信号、管道、VMA/swap、SMP、磁盘、身份、osh 管道、调试报告、用户工具箱、网络（v1.3.0） |
+| 二、串口自动化 | `tools/test_shell.py` 驱动 QEMU `-serial stdio` | 131 项 | 端到端：内核 shell 全量回归、首启注册、登录世界、脚本化 shell、osh 调试命令、交互工具箱（v1.1.0）、交互检索与行编辑（v1.1.1）、线程与作业控制（v1.2.0）、网络工具（v1.3.0）、断电存续 |
 | 三、辅助校验 | `tools/` 下若干脚本 | 随用随跑 | syscall 表一致性、ELF/GOT 检查、镜像 dump 等 |
 
 三层互补：第一层证明**内核机制**正确（可观测行为，非打印语句），
@@ -94,11 +104,12 @@ python build.py test -smp 2; python build.py test -smp 1; python tools/test_shel
 python build.py test          # 默认 -smp 2
 python build.py test -smp 2
 python build.py test -smp 1   # 单核回归
+python build.py test -nonet   # 无网卡启动回退
 ```
 
-- 构建内核后，QEMU 无头运行，串口日志写入 `build/serial.log` 并回显到终端
+- 构建内核后，QEMU 无头运行；完整串口日志写入 `build/serial.log`，失败时打印尾部
 - 超时 180s；超时视为失败
-- 通过判据：串口出现 `GATES-OK` 与 `NOVIX-BOOT-OK`，汇总为双核 53/53 或单核 52/52，失败数为零
+- 通过判据：QEMU 退出码 1、串口出现 `GATES-OK` 与 `NOVIX-BOOT-OK`、汇总为 60/60 且失败数为零、`boot: interrupts on (... N cpu(s))` 的 N 与 `-smp` 一致；`-nonet` 额外确认 `net: no e1000 ... network disabled` 与 gate K 的 skip 行
 
 **退出码语义**
 
@@ -126,6 +137,7 @@ python build.py test -smp 1   # 单核回归
 | H | disk（4 项） | FAT32 挂载为根 + 驱动模型 + RTC；AP 活跃，FAT 锁跨核竞争是证明的一部分 |
 | I | uid（5 项） | 身份与权限边界；不做 PMM 快照（inode 缓存永久占用是设计使然） |
 | J | osh（4 项） | dup2 系统调用端到端 + 脚本工具链随镜像发行 + 调试报告内核侧断言 |
+| K | net（7 项） | v1.3.0：校验和、UDP 回环、socket fd 全路径恒过；e1000 链路/MAC、网关 ARP、网关 ICMP 在无网卡时打印 skip。PMM 快照校验零页泄漏 |
 
 `-smp 1` 与 `-smp 2` 双跑的意义：SMP 套件断言随核数自适应，单核跑用于**回归**，
 确保多核协议（`on_cpu` 所有权、TLB shootdown IPI）的修复没有在单核路径引入退化。
@@ -225,6 +237,18 @@ python build.py test -smp 1   # 单核回归
 | `debug_syscalls` | sys_ps/cpus/meminfo 背后的内核报告：表头、每 CPU 一行、内存数值、-v 附加 swap 行 |
 | `user_toolbox` | v1.1.0：getdents/unlink/datetime 的内核侧断言——/bin 列表（entries 尾行）、/tmp unlink 往返（列见→删→列不见）、RTC 日期行 sane |
 
+**net（7）** — gate K（v1.3.0）
+
+| 项 | 验证内容 |
+|----|----------|
+| `checksum` | IPv4 首部反码和等于已知值 0x1078；填入后整首部校验为 0 |
+| `udp_loopback` | 两个内核 socket，发送到本机端口，载荷与来源地址一致（不需要网卡） |
+| `socket_fd` | socket(2)→bind→sendto→recvfrom→close(2) 全路径；关闭后同端口可再绑定（槽位已释放） |
+| `e1000_link` | 网卡存在时 `STATUS.LU` 为真、MAC 非全 0/全 FF；无网卡打印 skip |
+| `arp_gateway` | 向 10.0.2.2 发 ARP 请求并在 2 s 内收到应答（slirp 必答）；无网卡 skip |
+| `icmp_self` | 自 ping（回环，不经过网线）返回 0 ms——无网卡也恒过 |
+| `icmp_gateway` | 向 10.0.2.2 发 ICMP echo 并收到 reply（真实 slirp 往返）；无网卡 skip |
+
 ---
 
 ## 5. 第二层：串口自动化 shell 测试
@@ -247,13 +271,13 @@ python tools/test_shell.py
 
 | 会话 | 启动方式 | 检查数 | 内容 |
 |------|----------|--------|------|
-| 1 | `root=/dev/hd0 interactive console=debug` | 54 | 直接进内核调试 shell，跑 v0.2.0–v1.2.0 全量命令回归 |
-| 2 | 默认启动（零账户镜像） | 70 | getty 发现零账户 → 首启注册向导 → 登录世界 → 脚本化 shell → osh 调试命令 → 文本/文件工具箱 → 线程与 Ctrl-C 作业控制（v1.2.0） |
+| 1 | `root=/dev/hd0 interactive console=debug` | 54 | 直接进内核调试 shell，跑 v0.2.0–v1.3.0 全量命令回归 |
+| 2 | 默认启动（零账户镜像） | 75 | getty 发现零账户 → 首启注册向导 → 登录世界 → 脚本化 shell → osh 调试命令 → 文本/文件工具箱 → 线程与 Ctrl-C 作业控制（v1.2.0）→ 网络工具与 Ctrl-C 打断阻塞 ping（v1.3.0） |
 | 3 | 全新启动 | 2 | 断电后注册账户存续、注册向导**不再运行**、仅会话 2 改过的密码可用 |
 
-合计 **126** 项。
+合计 **131** 项。
 
-### 5.3 126 项明细
+### 5.3 131 项明细
 
 **会话 1（内核 shell，54 项）**
 
@@ -271,7 +295,7 @@ python tools/test_shell.py
 | 行编辑/信号 | `ctrl-c echo`、`ctrl-c kill`、`backspace edit` |
 | Tab 补全/历史 | `tab list`、`tab uptime`、`tab forker`、`history recall`、`tab forker rerun` |
 
-**会话 2（首启注册 + 登录世界 + 交互工具箱 + 线程作业控制，70 项）**
+**会话 2（首启注册 + 登录世界 + 交互工具箱 + 线程作业控制 + 网络，75 项）**
 
 | 分组 | 检查项 |
 |------|--------|
@@ -284,6 +308,8 @@ python tools/test_shell.py
 | osh 交互检索（v1.1.1） | `osh up-up recall + history`（↑↑ 召回次新行重跑+两次 history 列表）、`osh home insert`（Home+行首插入）、`osh ctrl-u clear`、精确计数 `osh ctrl-u killed line`、`osh ctrl-w killed word` |
 | osh 工具箱 | v1.1.0 九件端到端：`osh ls dir tag`（`<dir>` 标注）、`osh pwd home`（登录家目录）、`osh cd tmp prompt`（prompt 跟随 cwd）、`osh touch ls`、`osh cp+mv roundtrip`（cat 证内容搬运）、`osh rm missing`（失败文案）、`osh date local`（RTC 行）、`osh uname`（版本行）、`osh history`（编号列出） |
 | 线程与作业控制（v1.2.0） | `osh thread counter`（双线程互斥计数 20000 精确）、`osh thread cross-cpu`（跨核并行证据）、`osh ctrl-c kills fg`（前台作业死，rc=130=128+SIGINT）、`osh ctrl-c bg alive`（后台作业存活、提示符可用） |
+| 网络（v1.3.0） | `osh nc loopback`（`NC-ECHO-OK`：bind/sendto/recvfrom 回环一致）、`osh ping reply`（网关 `40 bytes from 10.0.2.2`）、`osh ping stats`（`2 packets transmitted, 2 received, 0% loss`）、`osh ctrl-c ping`（`pingkill=130`：阻塞在 ping 系统调用里的前台作业被 SIGINT 杀死） |
+| 作业显示（v1.3.0 修复） | 精确计数 `no pid-0 jobs row`（`pid 0 done` 出现次数必须为 0：`jobs` 保留已完成作业的真实 pid） |
 
 **会话 3（断电存续，2 项）**
 
@@ -317,10 +343,12 @@ python tools/test_shell.py
 ## 7. 构建与运行（非测试但常用）
 
 ```powershell
-python build.py                 # 构建：内核 + 52 个用户程序 + 64MiB FAT32 镜像
+python build.py                 # 构建：内核 + 53 个用户程序（保留交互盘）
+python build.py image           # 重建交互 FAT32 盘（清空账户/文件）
 python build.py run             # 构建并交互启动（默认 2 CPU；首启进注册向导）
 python build.py run -smp 1      # 单核交互启动
-python build.py clean           # 清空 build/
+python build.py verify          # 双核 + 单核 + shell 全套门禁
+python build.py clean           # 清空 build/（保留交互盘）
 python build.py iso             # 生成 novix.iso（需 grub-mkrescue + xorriso）
 ```
 
@@ -329,8 +357,10 @@ python build.py iso             # 生成 novix.iso（需 grub-mkrescue + xorriso
 | 路径 | 内容 |
 |------|------|
 | `build/kernel.elf` | 内核（Multiboot1 + a.out-kludge，QEMU `-kernel` 直启） |
-| `build/user/*` | 52 个 ring3 用户程序 |
-| `build/novix-hd.img` | 64 MiB FAT32 持久化根（零账户出厂镜像） |
+| `build/user/*` | 55 个 ring3 用户程序 |
+| `build/novix-hd.img` | 64 MiB FAT32 持久化根（零账户出厂镜像；`build`/`run`/`clean` 保留） |
+| `build/test-hd.img` | 内核门禁的一次性盘（每次 `test` 重建） |
+| `build/shell-hd.img` | shell 门禁的一次性盘（每次 `test_shell.py` 重建） |
 | `build/novix.iso` | GRUB multiboot ISO（`iso` 目标产出） |
 | `build/serial.log` | `test` 目标的串口日志 |
 
@@ -339,6 +369,7 @@ python build.py iso             # 生成 novix.iso（需 grub-mkrescue + xorriso
 ```powershell
 ..\tools\qemu-pkg\qemu-system-x86_64.exe -kernel build\kernel.elf -m 128M -smp 2 `
   -drive file=build\novix-hd.img,format=raw,if=ide,index=0,media=disk `
+  -netdev user,id=n0 -device e1000,netdev=n0 `
   -rtc base=localtime -serial stdio -append "root=/dev/hd0 interactive console=debug"
 ```
 
@@ -346,7 +377,7 @@ python build.py iso             # 生成 novix.iso（需 grub-mkrescue + xorriso
 
 Windows 没有原生 grub-mkrescue（MSYS2 只有 xorriso、没有 grub 包），
 **必须借 Linux 环境**。WSL2 是推荐路径（2026-10 已在本机验证，
-`novix.iso` 经 GRUB 引导跑完全部 52 项内核自测）。
+`novix.iso` 经 GRUB 引导跑完全部内核自测（双核 60 项）。
 
 一次性安装（管理员 PowerShell 装 WSL，工具在 Ubuntu 内装）：
 
@@ -392,7 +423,7 @@ wsl -d Ubuntu-22.04 -- bash -c "cd /mnt/d/Projects/LINUX-REDEVELOP/os && \
 - **SMP 拓扑要显式**：`-smp 2` 裸参数下 SeaBIOS 的 MP 表只报 1 CPU
   （gate G 自适应通过但只有单核）；`-smp 2,sockets=2,cores=1,threads=1`
   才能双核上线（见根 DESIGN.md 的 SeaBIOS 教训）
-- grub.cfg（2026-10-15 起）为**三菜单项**：默认 `Novix 1.2.1 -- run`
+- grub.cfg（2026-10-15 起）为**三菜单项**：默认 `Novix 1.3.0 -- run`
   （`root=/dev/hd0 interactive`，进注册/登录世界，登录后是用户态
   shell osh）、第二项 `kernel self-test`（自测后
   `NOVIX-BOOT-OK` 停机）、第三项 `kernel debug shell`
@@ -461,3 +492,4 @@ wsl -d Ubuntu-22.04 -- bash -c "cd /mnt/d/Projects/LINUX-REDEVELOP/os && \
 | v1.1.8 | 51（fs 增 procfs，双跑） | 122（54 内核 shell + 66 首启/登录/工具箱 + 2 断电注册存续） |
 | **v1.2.0** | **52（vm 增 thread_fork_mixed）** | **126（54 + 70：线程跨核证据 + Ctrl-C 前后台语义）** |
 | **v1.2.1** | **53（SMP 增 smp_shared_mm：共享 mm 的 COW 兄弟可见性；smp=1 为 52）** | **126（无新增；磁盘隔离 + 串口标记校验）** |
+| **v1.3.0** | **60（gate K 增网络 7 项：校验和/UDP 回环/socket fd/e1000/ARP/本机 ICMP/网关 ICMP；双核、单核、无网卡三跑均 60）** | **131（54 + 75：nc 回环、ping 网关回包与统计、Ctrl-C 打断 ping、jobs pid 回归）** |

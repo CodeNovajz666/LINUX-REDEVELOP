@@ -83,6 +83,9 @@ void mm_acquire(struct mm *mm);
 /* reap/exec-time cleanup: drop this task's reference; only the LAST
  * releaser frees swapped slots, the page tables and the vma list */
 void mm_release(struct task *t);
+/* exec swap: drop one (mm, page_dir) reference by value, for a directory
+ * that is no longer the live CR3 (the last reference tears it down) */
+void mm_release_pd(struct mm *mm, uint64_t pd);
 /* free just the vma list + struct (no page tables): failure-path rollback */
 void mm_free_vmas(struct mm *mm);
 

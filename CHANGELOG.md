@@ -3,6 +3,71 @@
 版本号约定见 ROADMAP.md：次版本号递增 = 交付一个完整子系统；
 修订号递增 = 稳定性/小改进。
 
+## v1.3.0 —— 网络入门：e1000 + ARP/IPv4/ICMP/UDP + socket/ping/nc（2026-12-11）
+
+第一个网络版本，兑现 ROADMAP"延伸方向第一条"。
+
+**驱动与协议栈**
+- PCI 配置空间扫描（CF8/CFC）探测 e1000（8086:100E）；BAR0 落在
+  boot.S 既有的 [3 GiB, 4 GiB) 恒等映射内，不需要新的映射接口。
+- e1000 复位、EEPROM MAC 读取、CTRL.SLU 建链；8 项 TX/RX DMA 环；
+  `netd` 内核线程每 tick 轮询收包（v1.3 无 RX 中断，中断/NAPI 下半部
+  留给 v1.4）。
+- ARP 请求/应答 + 4 项缓存；IPv4（不分片、无选项）；ICMP echo；
+  UDP 发送（校验和置 0）与接收。目标为本机地址的 UDP 直接回环入队，
+  不经过网卡。
+- 无网卡时 `net_init()` 如实打印 `network disabled` 并继续启动；
+  UDP 回环与自 ping 仍然可用。
+
+**系统调用与工具**
+- SOCKET(53)/BIND(54)/SENDTO(55)/RECVFROM(56)/PING(57)。socket 是普通
+  fd（close(2) 释放）；sendto/recvfrom 的五参数走 rdi/rsi/rdx/r10/r8。
+  ARP 未解析返回 -2，ulib 以 usleep 重试（与 pipe 的 EAGAIN 约定一致）。
+- `/bin/ping`：ICMP echo，默认目标 10.0.2.2（QEMU user-net 网关）。
+- `/bin/nc`：无参数时 bind 7000 + 向 127.0.0.1:7000 发送并核对回包
+  （`NC-ECHO-OK`）；带参数时发送单发 UDP 并等待 1.5 s 回包。
+
+**门禁**
+- 新增 gate K（7 项）：校验和、UDP 回环、socket fd 全路径、e1000
+  链路/MAC、网关 ARP、本机 ICMP、网关 ICMP。无网卡时后四项打印
+  `(no NIC -- ... skipped)` 而不是失败——"网络可选"就是契约。
+- QEMU 接线：`-netdev user,id=n0 -device e1000,netdev=n0`；
+  `test -nonet` 与 `verify` 第三段用 `-nic none` 验证无网卡启动。
+- 测试账目：双核 60/60、单核 60/60、无网卡 60/60、shell 131/131、
+  syscall 文档 57/57，0 告警 / 0 panic。
+
+**2026-12-14 交互复测修复补记**
+- **Ctrl-C 打不断阻塞中的 `ping`**：`net_sys_ping` 的等待循环在系统调用
+  内（`int 0x80` 入口 IF=0），嵌套 `kyield()` 又持续恢复 IF=0，串口
+  IRQ 在整个等待期间无法投递；0x03 直到命令结束后的下一次控制台读才
+  被抽干，此时前台组已恢复成 osh，于是 SIGINT 误杀了下一行输入。
+  修复：net.c 增加 `net_wait_tick()`，在无锁的等待点显式开中断
+  （ping/ARP/recv 空队列/自检四处统一使用）。shell 新增回归
+  `osh ctrl-c ping`（`pingkill=130`）。
+- **`jobs` 对已完成作业显示 `pid 0`**：`reap_finished_jobs()` 回收后把
+  pid 数组清零，显示又取该数组。修复：作业记录保留 `last_pid`；
+  shell 新增精确计数回归（`pid 0 done` 必须出现 0 次）。
+- **交互盘过期无保护**：`build.py run` 检测到 `build/novix-hd.img`
+  比用户态源码旧时直接拒绝启动（exit 2）并给出 `image` /
+  `-allow-stale` 两条路径，不再把新内核和旧 `/bin` 混在一起跑。
+- **`ping` 计数静默截断**：超过 10 包时打印 `ping: count capped at 10`。
+- **偶发 `exec` 三重故障（2026-12-14 复现并修复）**：完整矩阵的 shell
+  段连续两次在三重故障下复位（QEMU exit 0，无 panic 输出）；QEMU
+  `-d int,cpu_reset` trace 显示 `exec` 系统调用后 ring0 在 `kfree` 中
+  访问内核堆地址 #PF（CR3 已不映射内核低区），随后 #DF → 三重故障。
+  根因：`task_exec` 在**仍运行于旧页目录时**调用 `mm_release` 销毁旧
+  目录，另一 CPU 可立即复用并清零被释放的页表帧，把内核自己的映射
+  抽走。修复：先安装新 CR3 再释放旧目录，并把引用计数释放拆成
+  `mm_release_pd(mm, pd)`；`paging_destroy_user_dir` 增加 fail-fast
+  自检（发现传入的是当前 CR3 立即 panic 报错，不再退化成静默三重
+  故障）。复测：150 条双段管道（约 300 次 exec）无复位，内存稳定。
+- 复测：交互会话验证前三项行为；shell 账目 129 → 131。
+
+**已知边界**（教学范围，写进 DESIGN）
+- 轮询而非中断；无分片/重组、无 TCP、无 DHCP/DNS、无 SO_REUSEADDR。
+- UDP 发送校验和置 0（接收不校验）；8 个 socket、每 socket 4 深队列；
+  ping 同一时刻一个（id/seq 是全局状态）。
+
 ## v1.2.1 —— 维护基线：磁盘隔离、门禁可信度与安全修复（2026-12-03）
 
 修订版，不新增功能；目标是让发布测试可重复、交互数据不被测试覆盖。
@@ -33,6 +98,17 @@
   osh 子进程关闭继承 fd。
 
 **测试账目**：双核 53、单核 52、shell 126。
+
+**2026-12-09 复查补正**
+- `build.py test` / `verify` 现在也运行 `tools/check_syscalls.py`
+  （52/52），不再只由 `build`/`image` 触发。
+- 修正 DESIGN §5.4 的“页目录单加载”表述：线程共享 mm 时同一页目录
+  可加载在多核；`refs>1` 的 COW/munmap/brk 必须广播 shootdown。
+- `-smp` 上界从 8 收紧到 4（与 `SMP_MAX` 一致）；`clean` 保留交互盘。
+- README 增加“1.2.1 更新 / 60 秒上手 / 诊断门禁 / 容量边界 / 继续阅读”，
+  并新增中文版 `README.zh-CN.md`。
+- 复查门禁：`build.py verify` 三段 PASS；shell 复跑 126/126；
+  编译告警/错误/panic 均为 0。
 
 ## v1.2.0 —— 线程与作业控制：clone、pthread、进程组、Ctrl-C（2026-10-28）
 
