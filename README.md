@@ -26,6 +26,120 @@ thing.
 Novix 1.3.0 -- a real OS, grown out of a kernel module
 ```
 
+## The road to 1.3.0
+
+Novix did not arrive as one big drop. It grew through 23 releases, each
+closing one subsystem and each accepted only when its gate matrix was
+green. The counts below are the ledger at the moment that release
+shipped (kernel self-tests · shell checks).
+
+### 2026-08 → 2026-09: prove it is a real kernel
+
+- **v0.1.0 — a real kernel.** Replaced the simulated Linux module with a
+  bootable i386 OS: Multiboot, GDT/TSS/IDT/PIC/PIT, preemptive
+  multitasking with five schedulers plus aging, a bitmap physical
+  allocator, a kernel heap, ring3 ELF32 loading, 10 syscalls, `waitpid`
+  with zombie reaping, and a PS/2 + serial shell. *(10)*
+- **v0.1.1 — one process's death stops being the machine's death.**
+  ring3 exceptions terminate only the offender (exit status `128+signo`);
+  only kernel-mode faults panic. `kill`, `ps` and leveled `klog` arrived,
+  plus fault-injection programs and the first shell automation. *(13 · 12)*
+- **v0.2.0 — programs leave the kernel image.** VFS with inode/file
+  operation tables, ramfs + devfs, a per-task fd table, and `spawn`
+  loading `/bin/<name>` from an initrd packed by `mkramfs.py`. *(18 · 21)*
+- **v0.3.0 — x86_64 long mode and the first Rust module.** A long-mode
+  trampoline, 64-bit ELF loader, 22-qword `pt_regs`, and four-level page
+  tables in `paging.rs` (a `no_std` Rust static library). The entire
+  previous test suite passed **unmodified** — the hardest proof that the
+  port was real. *(18 · 21)*
+
+### 2026-09 → 2026-10: grow a Unix process model
+
+- **v0.4.0 — fork/exec and copy-on-write.** Per-page reference counts,
+  COW PTEs, shared open-file descriptions, pid reuse rules, and four
+  programs (`spawner`, `forker`, `forkacct`, `execer`) that prove
+  isolation and page accounting. *(22 · 25)*
+- **v0.5.0 — signals, a user heap, and pipes.** `sbrk` + user-space
+  malloc/free, signals 1..31 with a sigreturn trampoline, signal masks,
+  pipes with `EAGAIN` retry semantics, `WNOHANG`, shell Ctrl+C, and the
+  first line editor (Tab completion, 16-entry history). *(27 · 32)*
+- **v0.6.0 — demand paging and swap.** Ordered VMAs, FILE/ANON/swap-in
+  fault paths (resolved for both privilege levels), a kswapd clock
+  algorithm over a 4 MiB slot pool, anonymous `mmap`/`munmap`, and
+  `mem -v` counters. *(30 · 42)*
+- **v0.7.0 — SMP.** MP-table topology discovery, an AP trampoline
+  (INIT-SIPI-SIPI), per-CPU GDT/TSS/`%gs`, LAPIC timers and IPIs,
+  spinlocks with a written lock order, one global runqueue with the
+  `on_cpu` ownership protocol, and ranged TLB shootdown. *(34 · 45)*
+- **v0.8.0 — a disk that survives power-off.** ATA PIO (LBA28, MBR), a
+  FAT32 implementation with LFN read+write, a unified driver model with a
+  `/dev` registry, a CMOS RTC, and a persistent FAT32 root. The
+  power-cycle test re-mounts the same disk in a fresh instance. *(38 · 50)*
+- **v0.9.0 — users and login.** uid/gid/ruid in the PCB, SUID exec, POSIX
+  owner/group/world checks with a boot-time FAT permission fixup, and the
+  `init → getty → login → sh` chain driven by `/etc/inittab` over salted
+  SHA-256 shadow entries. Eleven syscalls (27-37) and eight commands made
+  "who are you?" real. *(41 · 66)*
+
+### 2026-10 → 2026-12: become a usable system
+
+- **v1.0.0 — a scripting shell and a first boot that asks who you are.**
+  osh landed with pipelines, redirections, background jobs, variables and
+  `$?`; `dup2` (38) and the debug report syscalls (39-41) wired it up; a
+  user-space init reads `/etc/init`; `/etc/motd` greets you after login;
+  an ISO target appeared; and the disk ships **zero accounts**, so the
+  first boot runs a two-step registration wizard. *(43 · 78)*
+- **v1.1.0 — the everyday toolbox.** `getdents`/`unlink`/`datetime`
+  (42-44) brought `ls`, `pwd`, `rm`, `cp`, `mv`, `date`, `sleep`,
+  `uname` and `clear` into `/bin`, plus osh `history`. *(46 · 96)*
+- **v1.1.1 — line editing that behaves.** Arrow keys, Home/End,
+  Ctrl-U/Ctrl-W and history recall in both shells; the heap base became
+  dynamic, fixing a boot-time double fault caused by a growing kernel
+  image. *(46 · 105)*
+- **v1.1.2 — real file operations.** `rename(2)`/`rmdir(2)` (45/46)
+  across VFS, ramfs and FAT32; `mv` takes the rename fast path and falls
+  back across mounts; `mkdir` ownership fixed. *(47 · 109)*
+- **v1.1.3 — hardened credentials.** PBKDF2-HMAC-SHA256 with per-line
+  iteration counts, automatic upgrade of legacy hashes at login, and a
+  checked privilege drop in `login` (the classic CVE spot). *(48 · 109)*
+- **v1.1.4 — a structural stack guard.** 8-page user stack with an
+  unmapped guard below and the mmap allocator capped underneath, so
+  runaway recursion ends in a clean SIGSEGV. *(49 · 110)*
+- **v1.1.5 — the environment becomes real.** NULL-terminated `envp` in
+  the exec ABI, `environ` published by crt0, osh `export`, `$PATH`
+  lookup, `/bin/env`. *(49 · 113)*
+- **v1.1.6 — a text toolbox.** `wc`, `head`, `tail`, `which`, `find`,
+  `cut`, all in user space on existing syscalls. *(49 · 119)*
+- **v1.1.7 — a complete identity model.** (euid, egid, ruid, rgid) split,
+  `setreuid`/`setregid` (47/48) and `access` (49), with POSIX
+  drop-and-regain rules. *(50 · 119)*
+- **v1.1.8 — procfs.** Read-only `/proc` with `uptime`, `version`,
+  `meminfo` and `cpuinfo`, regenerated on every read — the module's fake
+  `/proc/procman` finally made real. *(51 · 122)*
+- **v1.2.0 — threads and job control.** `clone(CLONE_VM)` with a
+  reference-counted (mm, page_dir) pair and a per-mm lock, a minimal
+  pthread (`create`/`join`/`exit`/`mutex`), `setpgid`/`getpgrp` (51/52),
+  and Ctrl+C routed to the console foreground group. A performance round
+  followed: word-wide copies, single-pass directory enumeration, O(1)
+  FAT appends, one CR3 reload per fork, ranged TLB shootdown. *(52 · 126)*
+- **v1.2.1 — a maintenance baseline.** Interactive, test and shell disks
+  are isolated; gates validate serial markers instead of trusting an
+  exit code; `build.py verify` runs the whole matrix; `sigreturn` frames
+  are validated; TLB shootdown became a 64-entry ring; #DF got an IST
+  stack. *(53/52 · 126)*
+
+### 2026-12: the first network bite
+
+- **v1.3.0 — e1000 + a minimal stack.** PCI CF8/CFC scan, e1000
+  (82540EM) with DMA TX/RX rings, ARP cache, IPv4, ICMP echo, UDP, and
+  `socket`/`bind`/`sendto`/`recvfrom`/`ping` (53-57); `/bin/ping` and
+  `/bin/nc`; a NIC-less boot is a normal boot. The post-release pass
+  (2026-12-14) fixed Ctrl-C during a blocked `ping`, the `jobs` pid
+  display, stale-disk booting and the silent ping cap — and a QEMU
+  instruction trace root-caused an intermittent `exec` triple fault
+  (the live page directory was being freed before the CR3 switch), now
+  guarded by an ordering contract and a fail-fast check. *(60/60/60 · 131)*
+
 ## What's new in 1.3.0
 
 - **A NIC driver.** PCI CF8/CFC scan finds the e1000 (8086:100E); BAR0
@@ -47,6 +161,11 @@ Novix 1.3.0 -- a real OS, grown out of a kernel module
   `test -nonet` boots with `-nic none` to prove the fallback.
 - **Version alignment.** The boot banner, `uname`, getty, GRUB and the
   docs all report 1.3.0.
+- **Fixes after the release (2026-12-14).** Ctrl-C now reaches a program
+  blocked in the ping syscall; `jobs` keeps a finished job's real pid;
+  `build.py run` refuses a stale interactive disk; `ping` announces its
+  count cap; and the exec page-directory ordering fault is fixed and
+  fail-fast guarded.
 
 See [CHANGELOG.md](CHANGELOG.md) for the full list.
 
@@ -80,7 +199,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full list.
 | procfs (v1.1.8) | ✅ | read-only synthetic `/proc` with `uptime`, `version`, `meminfo`, `cpuinfo`, generated live on every read; no write path at all — the original module's fake `/proc/procman` made real |
 | Threads & job control (v1.2.0) | ✅ | `clone(2)` with `CLONE_VM` — threads share one reference-counted (mm, page_dir) pair, each with its own kernel stack; a per-mm lock makes shared-CR3 faults/sbrk/kswapd safe on SMP; minimal **pthread** in ulib (`create`/`join`/`exit`/`mutex`, `/bin/thread_hello` shows two threads on two cpus at once); `setpgid`/`getpgrp` (51/52); osh jobs each run in one process group and the console foreground group (ioctl `TCSETPGRP`) is what Ctrl-C SIGINTs — foreground job dies (status 130), background jobs and the prompt survive |
 | Kernel fast paths (v1.2.0 perf round) | ✅ | word-wide `memcpy`/`memset`/`memmove` (`rep movsq`/`stosq`), `rep insw`/`outsw` ATA PIO, single-pass directory enumeration (`vfs_dir_foreach` — a listing used to cost one full directory re-scan per entry, O(entries²) on FAT), FAT32 O(1) appends via a chain-tail cache plus whole-cluster I/O straight to the caller buffer (no bounce copy, no read-modify-write for full clusters), one CR3 reload per `fork` instead of per-page `invlpg`, a 64-entry ranged TLB-shootdown ring (one broadcast per region; a lagging CPU full-flushes instead of losing a range), O(1) `pmm` bit-scan + heap free counter, and a one-pass exit teardown that frees swap slots inside the page-table walk |
-| init & userspace infra (v1.0.0) | ✅ | `/bin/init` reads `/etc/init` (one-shot lines + one supervised `respawn` service, SysV rule), `/etc/motd` after login, `echo`/`grep` in /bin; ISO build target (`build.py iso`, grub multiboot menu, host-tool gated); docs set: `docs/syscall.md` (52 entries, CI-checked against the header), `docs/driver-writer-guide.md`, `docs/DESIGN.en.md` |
+| init & userspace infra (v1.0.0) | ✅ | `/bin/init` reads `/etc/init` (one-shot lines + one supervised `respawn` service, SysV rule), `/etc/motd` after login, `echo`/`grep` in /bin; ISO build target (`build.py iso`, grub multiboot menu, host-tool gated); docs set: `docs/syscall.md` (57 entries, CI-checked against the header), `docs/driver-writer-guide.md`, `docs/DESIGN.en.md` |
 | Testing | ✅ | 60 kernel self-tests on 2 CPUs, 60 on 1 CPU, and 60 on a NIC-less boot (the network-hardware cases skip honestly) + 131/131 automated shell checks over three live sessions: kernel-shell regression, first-boot registration + login/scripting/toolbox/network smoke test, persistence of the registered accounts across poweroff |
 
 Tests verify observable behavior, not print statements: scheduling
@@ -266,7 +385,7 @@ os/                     ← the real OS (Novix)
 ├── docs/syscall.md     the 57-entry syscall reference (CI-checked)
 ├── docs/driver-writer-guide.md   how to add a /dev driver
 ├── grub.cfg            GRUB menu staged into novix.iso by `build.py iso`
-├── build.py            build / run / test / iso / clean (-smp N)
+├── build.py            build / image / run / test / verify / iso / clean (-smp N)
 └── Makefile            convenience wrapper (make run / test / test1 / shell)
 tools/                  ← bundled Windows toolchains: zig, qemu-system-x86_64
 src/                    ← the original Linux kernel module (historical)
@@ -385,6 +504,26 @@ Limits worth knowing before extending it:
 - FAT stores no Unix permission bits (a boot-time fixup rebuilds them);
 - QEMU `-kernel` is the tested path; `build.py iso` is host-tool gated
   and untested on bare metal; `poweroff` relies on `isa-debug-exit`.
+
+## AI use
+
+Novix is developed with AI assistance, and the repository records it
+instead of hiding it:
+
+- **Coding agents**: code, tests and documentation are written and reviewed
+  in AI pair-programming sessions — TraeCode's coding agent
+  (DeepSeek-V4.1-Flash) as the main driver, with GPT-6.3 Astra contributing
+  additional review and drafting.
+- **Human-owned decisions**: architecture, scope, version gates and final
+  acceptance stay with the maintainer. No matter who (or what) wrote a
+  change, it must pass the same `build.py verify` gate before it lands.
+- **Verification over trust**: assertions, serial-marker gates, QEMU
+  instruction traces and the 131-check shell suite exist because generated
+  code is only as good as the evidence behind it. Defects found this way —
+  including the exec page-directory ordering fault that caused an
+  intermittent triple fault — are documented in [CHANGELOG.md](CHANGELOG.md).
+- AI-generated code and text can still be wrong; issues and corrections are
+  welcome.
 
 ## Read next
 

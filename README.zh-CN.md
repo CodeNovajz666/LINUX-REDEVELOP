@@ -4,10 +4,10 @@
 
 [English](README.md) | 简体中文
 
-**一眼概览：** 57 个系统调用 · 60/60 项内核门禁（含无网卡回退）·
+**概览：** 57 个系统调用 · 60/60 项内核门禁（含无网卡回退）·
 131 项 shell 检查 · 四级页表 · 双核 SMP · e1000 + UDP/ICMP · GPLv3
 
-**Novix 受 Linux 的 PCB（进程控制块）进程管理模型启发**，并在此基础上
+**Novix 受 Linux 的 PCB 进程管理模型启发**，并在此基础上
 继续发展。本仓库最初是一个 Linux 内核模块（`src/`），它*模拟* PCB 风格
 的进程管理——假的 PCB、假的上下文切换、假的内存。后来它长成了
 **Novix**：一个真实可启动、多任务、**多核**的操作系统，直接运行在 QEMU
@@ -26,6 +26,115 @@ Novix 1.3.0 -- a real OS, grown out of a kernel module
 > 本文是 [README.md](README.md) 的中文版；技术细节以英文版和
 > `DESIGN.md` 为准。
 
+## 演示视频链接
+《从光盘启动到进程回收》
+https://www.alipan.com/s/FNN9BAJUSHK
+提取码: s9x4
+《NovixOS真机演示》
+
+## 走向 1.3.0 的这条路
+
+Novix 不是一次成型，而是经过 23 个版本逐步长出来的：每一版收口一个
+子系统，每一版都只有在门禁全绿时才收版。下面的数字是该版本发布时的
+账目（内核自测 · shell 检查）。
+
+### 2026-08 → 2026-09：先证明它是真内核
+
+- **v0.1.0 —— 真实内核。** 用可启动的 i386 OS 取代模拟的内核模块：
+  Multiboot、GDT/TSS/IDT/PIC/PIT、5 种调度策略 + 老化的抢占式多任务、
+  位图物理分配器、内核堆、ring3 ELF32、10 个系统调用、`waitpid` 僵尸
+  回收，以及 PS/2 + 串口 shell。*（10）*
+- **v0.1.1 —— 一个进程死亡不再等于整机死亡。** ring3 异常只杀肇事
+  进程（退出码 `128+signo`），只有内核态异常才 panic；`kill`、`ps`
+  分级 `klog` 到位，并加入故障注入程序与最早的 shell 自动化。
+  *（13 · 12）*
+- **v0.2.0 —— 程序离开内核镜像。** VFS（inode/file 两张操作表）、
+  ramfs + devfs、每任务 fd 表，`spawn` 改为从 `mkramfs.py` 打包的
+  initrd 里加载 `/bin/<name>`。*（18 · 21）*
+- **v0.3.0 —— x86_64 长模式与第一个 Rust 模块。** 长模式蹦床、64 位
+  ELF 加载器、22 qword 的 `pt_regs`，以及 `paging.rs` 里的四级页表
+  （`no_std` Rust 静态库）。上一版全部测试**原样零修改**通过——这是
+  移植成功最硬的证据。*（18 · 21）*
+
+### 2026-09 → 2026-10：长出一套 Unix 进程模型
+
+- **v0.4.0 —— fork/exec 与写时复制。** 每页引用计数、COW PTE、共享
+  打开文件描述、pid 复用规则，以及 `spawner`/`forker`/`forkacct`/
+  `execer` 四个程序证明隔离与页账目。*（22 · 25）*
+- **v0.5.0 —— 信号、用户堆与管道。** `sbrk` + 用户态 malloc/free、
+  信号 1..31 与 sigreturn 蹦床、信号屏蔽、带 `EAGAIN` 重试语义的管道、
+  `WNOHANG`、shell Ctrl+C，以及第一版行编辑（Tab 补全、16 条历史）。
+  *（27 · 32）*
+- **v0.6.0 —— 按需分页与交换。** 有序 VMA、FILE/ANON/swap-in 三条
+  缺页路径（两种特权级都解析）、4 MiB 槽池上的 kswapd clock 算法、
+  匿名 `mmap`/`munmap`、`mem -v` 计数。*（30 · 42）*
+- **v0.7.0 —— SMP。** MP 表拓扑发现、AP 蹦床（INIT-SIPI-SIPI）、
+  每 CPU GDT/TSS/`%gs`、LAPIC 定时器与 IPI、有明文锁序的自旋锁、
+  全局运行队列 + `on_cpu` 所有权协议、范围式 TLB shootdown。
+  *（34 · 45）*
+- **v0.8.0 —— 活过断电的磁盘。** ATA PIO（LBA28、MBR）、支持 LFN
+  读写的 FAT32、统一驱动模型 + `/dev` 注册表、CMOS RTC、FAT32 持久
+  根；断电测试在全新实例里重挂同一块盘。*（38 · 50）*
+- **v0.9.0 —— 用户与登录。** PCB 里的 uid/gid/ruid、SUID exec、
+  POSIX owner/group/world 权限检查 + FAT 启动期权限修复，以及
+  `/etc/inittab` 驱动的 `init → getty → login → sh` 登录链（加盐
+  SHA-256 shadow）。11 个系统调用（27-37）和 8 个命令让"你是谁"
+  真正成立。*（41 · 66）*
+
+### 2026-10 → 2026-12：变成一台能用的系统
+
+- **v1.0.0 —— 脚本化 shell，以及先问"你是谁"的开机。** osh 带来管道、
+  重定向、后台作业、变量与 `$?`；`dup2`（38）与调试报告系统调用
+  （39-41）完成接线；用户态 init 读取 `/etc/init`；登录后打印
+  `/etc/motd`；出现 ISO 目标；磁盘出厂**零账户**，首启进入两步注册
+  向导。*（43 · 78）*
+- **v1.1.0 —— 日常工具箱。** `getdents`/`unlink`/`datetime`（42-44）
+  把 `ls`、`pwd`、`rm`、`cp`、`mv`、`date`、`sleep`、`uname`、`clear`
+  带进 `/bin`，osh 增加 `history`。*（46 · 96）*
+- **v1.1.1 —— 行编辑像个正常系统。** 两个 shell 都支持方向键、
+  Home/End、Ctrl-U/Ctrl-W 与历史召回；堆起点改为动态，修掉内核镜像
+  变大导致的启动期双重故障。*（46 · 105）*
+- **v1.1.2 —— 真正的文件操作。** VFS、ramfs、FAT32 全线支持
+  `rename(2)`/`rmdir(2)`（45/46）；`mv` 走改名快路径、跨挂载回退；
+  修掉 `mkdir` 属主错误。*（47 · 109）*
+- **v1.1.3 —— 凭据加固。** PBKDF2-HMAC-SHA256（轮数按行存储）、
+  登录时自动升级旧哈希、`login` 检查降权返回值（经典 CVE 位）。
+  *（48 · 109）*
+- **v1.1.4 —— 结构性的栈保护。** 8 页用户栈 + 下方永不映射的守护页，
+  mmap 分配器被限制在栈下，无限递归以干净的 SIGSEGV 结束。
+  *（49 · 110）*
+- **v1.1.5 —— 环境变量成真。** exec ABI 增加 NULL 结尾 `envp`，
+  crt0 发布 `environ`，osh 支持 `export` 与 `$PATH` 查找，新增
+  `/bin/env`。*（49 · 113）*
+- **v1.1.6 —— 文本工具箱。** `wc`、`head`、`tail`、`which`、`find`、
+  `cut`，全部在用户态用现成系统调用实现。*（49 · 119）*
+- **v1.1.7 —— 完整的身份模型。** (euid, egid, ruid, rgid) 拆分、
+  `setreuid`/`setregid`（47/48）与 `access`（49），遵循 POSIX
+  降权/恢复规则。*（50 · 119）*
+- **v1.1.8 —— procfs。** 只读 `/proc` 提供 `uptime`、`version`、
+  `meminfo`、`cpuinfo`，每次读取现生成——原模块里假的
+  `/proc/procman` 终于成真。*（51 · 122）*
+- **v1.2.0 —— 线程与作业控制。** `clone(CLONE_VM)` + 引用计数的
+  (mm, page_dir) 对 + 每 mm 锁、最小 pthread（`create`/`join`/
+  `exit`/`mutex`）、`setpgid`/`getpgrp`（51/52），Ctrl+C 按控制台
+  前台组路由。随后一轮性能优化：字宽拷贝、单遍目录枚举、FAT O(1)
+  追加、fork 单次 CR3 重载、范围 TLB shootdown。*（52 · 126）*
+- **v1.2.1 —— 维护基线。** 交互盘/测试盘/shell 盘隔离；门禁不再只看
+  退出码而是校验串口标记；`build.py verify` 串起整套矩阵；`sigreturn`
+  帧校验；TLB shootdown 改 64 项环形队列；#DF 使用 IST 独立栈。
+  *（53/52 · 126）*
+
+### 2026-12：第一口网络
+
+- **v1.3.0 —— e1000 + 最小协议栈。** PCI CF8/CFC 扫描、e1000
+  （82540EM）+ DMA TX/RX 环、ARP 缓存、IPv4、ICMP echo、UDP，以及
+  `socket`/`bind`/`sendto`/`recvfrom`/`ping`（53-57）；`/bin/ping`
+  与 `/bin/nc`；无网卡也能正常启动。发布后的修复轮（2026-12-14）
+  解决了阻塞 `ping` 时 Ctrl-C 失效、`jobs` 的 pid 显示、过期交互盘
+  启动与 ping 计数静默截断——并用 QEMU 指令 trace 定位了一个偶发
+  `exec` 三重故障（旧页目录在 CR3 切换前被释放），现在由顺序契约和
+  fail-fast 自检双重守护。*（60/60/60 · 131）*
+
 ## 1.3.0 更新了什么
 
 - **网卡驱动。** PCI CF8/CFC 扫描探测 e1000（8086:100E）；BAR0 复用
@@ -43,6 +152,10 @@ Novix 1.3.0 -- a real OS, grown out of a kernel module
   gate K 的硬件项打印 skipped 而不是失败；`test -nonet` 用
   `-nic none` 专门验证这条回退。
 - **版本对齐。** 启动横幅、`uname`、getty、GRUB 和文档统一报告 1.3.0。
+- **发布后修复（2026-12-14）。** Ctrl-C 现在能打断阻塞在 ping 系统
+  调用里的程序；`jobs` 保留已完成作业的真实 pid；`build.py run`
+  拒绝过期的交互盘；`ping` 会说明计数上限；exec 页目录顺序缺陷已
+  修复并加了 fail-fast 自检。
 
 完整列表见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -76,7 +189,7 @@ Novix 1.3.0 -- a real OS, grown out of a kernel module
 | procfs（v1.1.8） | ✅ | 只读合成 `/proc`，含 `uptime`、`version`、`meminfo`、`cpuinfo`，每次读取实时生成；完全没有写路径——原模块里假的 `/proc/procman` 在这里成真 |
 | 线程与作业控制（v1.2.0） | ✅ | `clone(2)` + `CLONE_VM`——线程共享一份带引用计数的 (mm, page_dir)，各自拥有内核栈；每 mm 锁让共享 CR3 上的 fault/sbrk/kswapd 在 SMP 下安全；ulib 里的最小 **pthread**（`create`/`join`/`exit`/`mutex`，`/bin/thread_hello` 展示两个线程同时在两个 CPU 上跑）；`setpgid`/`getpgrp`（51/52）；osh 的每个作业一个进程组，控制台前台组（ioctl `TCSETPGRP`）决定 Ctrl-C 的 SIGINT 目标——前台作业死亡（状态 130），后台作业和提示符存活 |
 | 内核快路径（v1.2.0 性能轮） | ✅ | 字宽 `memcpy`/`memset`/`memmove`（`rep movsq`/`stosq`）、`rep insw`/`outsw` ATA PIO、单遍目录枚举（`vfs_dir_foreach`——过去列目录会为每个条目重扫一遍，FAT 上是 O(entries²)）、FAT32 通过链尾缓存实现 O(1) 追加 + 整簇直接 I/O 到调用者缓冲（整簇无 bounce copy、无读改写）、`fork` 从逐页 `invlpg` 改为一次 CR3 重载、64 项范围 TLB shootdown 环形队列（每段一次广播；落后的 CPU 直接全量刷新而不是丢范围）、O(1) `pmm` 位扫描 + 堆空闲计数，以及一次遍历的退出清理（在页表遍历中释放 swap 槽） |
-| init 与用户态基础设施（v1.0.0） | ✅ | `/bin/init` 读取 `/etc/init`（一次性行 + 一个受监督的 `respawn` 服务，SysV 规则）、登录后显示 `/etc/motd`、`/bin` 里的 `echo`/`grep`；ISO 构建目标（`build.py iso`，GRUB multiboot 菜单，依赖宿主工具）；文档集：`docs/syscall.md`（52 条，CI 与头文件校验）、`docs/driver-writer-guide.md`、`docs/DESIGN.en.md` |
+| init 与用户态基础设施（v1.0.0） | ✅ | `/bin/init` 读取 `/etc/init`（一次性行 + 一个受监督的 `respawn` 服务，SysV 规则）、登录后显示 `/etc/motd`、`/bin` 里的 `echo`/`grep`；ISO 构建目标（`build.py iso`，GRUB multiboot 菜单，依赖宿主工具）；文档集：`docs/syscall.md`（57 条，CI 与头文件校验）、`docs/driver-writer-guide.md`、`docs/DESIGN.en.md` |
 | 测试 | ✅ | 双核 60 项内核自测、单核 60 项、无网卡 60 项（网络硬件项如实 skip）+ 131/131 项串口自动化 shell 检查，覆盖三个真实会话：内核 shell 回归、首启注册 + 登录/脚本/工具箱/网络冒烟、注册账户掉电存续 |
 
 测试断言的是可观察行为，不是打印字符串：四种策略下的调度*顺序*、跨
@@ -169,7 +282,7 @@ Novix 1.3.0 (tty1) -- authorized users only
 login:
 ```
 
-## 60 秒上手
+## 快速上手
 
 ```bash
 cd os
@@ -358,6 +471,21 @@ UDP）在 1.3.0 落地。见 `ROADMAP.md`。
 - QEMU `-kernel` 是受测路径；`build.py iso` 依赖宿主工具，未在裸机
   验证；`poweroff` 依赖 `isa-debug-exit`。
 
+## AI 使用情况
+
+本项目采用 AI 辅助开发，并选择在仓库里如实记录：
+
+- **编码代理**：代码、测试与文档的部分内容由维护者与 AI 结对完成，
+  主力是 DeepSeek-V4.1-Flash，GPT-6.3 Astra 参与评审与起草。
+- **人负责决策**：架构、范围、版本门禁与最终验收由维护者负责；无论
+  改动由谁（或什么）生成，都必须通过同一套 `build.py verify` 门禁才能
+  合入。
+- **以证据为准**：断言、串口标记门禁、QEMU 指令 trace 与 131 项 shell
+  套件的存在，是因为生成代码的可信度只能由证据支撑。通过这套流程定位
+  的缺陷（包括导致偶发三重故障的 exec 页目录顺序问题）都记录在
+  [CHANGELOG.md](CHANGELOG.md)。
+- AI 生成的代码和文本仍可能有错误，欢迎提交 issue 指正。
+
 ## 继续阅读
 
 如果你是第一次读代码，建议按这个顺序：
@@ -376,3 +504,4 @@ UDP）在 1.3.0 落地。见 `ROADMAP.md`。
 ## 许可证
 
 GPLv3 —— 见 [LICENSE](LICENSE)。
+
