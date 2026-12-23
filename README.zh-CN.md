@@ -216,7 +216,7 @@ python build.py test         # 无头自测：双核 60 项；校验串口标记
 python build.py test -smp 1  # 单核回归（60 项）
 python build.py test -nonet  # 无网卡启动回退（-nic none）
 python build.py verify       # 全套矩阵：双核、单核、无网卡和 131 项 shell 检查
-python build.py run          # 交互启动：进入登录世界（getty）
+python build.py run -smp 2   # 交互启动：进入登录世界（默认 2 CPU；单核用 -smp 1）
 python tools/test_shell.py   # 三个真实串口会话上的 131 项自动检查
                              # （NOVIX_QEMU_TRACE=1 另存 QEMU 指令 trace）
 python build.py iso          # 通过 grub-mkrescue 生成 novix.iso（需 grub-pc-bin + xorriso）
@@ -281,6 +281,162 @@ ktest@novix:/home/ktest$ logout
 Novix 1.3.0 (tty1) -- authorized users only
 login:
 ```
+
+### 用户态与内核态
+
+Novix 严格区分 x86 的两种特权级，并提供两个不同的交互世界。内核代码始终运行在 ring0；用户程序运行在 ring3，通过 `int 0x80` 系统调用进入内核。
+
+| | 用户态（ring3） | 内核态（ring0） |
+|---|---|---|
+| 进入方式 | `python build.py run -smp 2` → `init → getty → login` → `osh` | QEMU 启动参数加 `console=debug` → 自检 → 内核调试 shell |
+| 提示符 | `root@novix:/root#` 或 `<user>@novix:/home/<user>$` | `novix>` |
+| 运行内容 | `osh` 以及 `/bin` 下的 ELF64 用户程序 | 内核代码；shell 命令直接查看或控制内核状态 |
+| 特权边界 | 57 个系统调用（`int 0x80`）检查用户指针并执行权限校验 | 已处于内核内部 |
+| 出错时 | ring3 异常只杀掉出错的进程（退出状态 `128+signo`） | 内核态故障 panic |
+| 典型命令 | `help`、`cd`、`export`、`ls`、`cat`、`hello`、`thread_hello`、`ping`、`nc` | `help`、`ps`、`cpus`、`mem -v`、`spawn NAME`、`policy N`、`kill PID [SIGNO]`、`uptime`、`poweroff` |
+
+`osh` 里也有 `ps`、`cpus`、`mem -v`、`upt` 这些内建命令，但它们仍运行在 ring3：通过系统调用 39–41 获取内核生成的只读报告，并不是内核调试 shell。`spawn`、`policy` 以及内核的 `kill` **只存在于 `novix>` 内核调试 shell**；在登录世界里请直接按名字运行 `/bin` 程序（例如 `spawner`、`hello`、`thread_hello`、`fault_div`）。在两个提示符下输入 `help` 都能查看该环境真实支持的命令集。
+
+### 交互启动流程
+
+以下命令均在 `os/` 目录执行。
+
+1. **构建项目。** 首次构建或想要一块干净的零账户盘时，先重建交互盘：
+
+   ```powershell
+   python build.py image    # kernel.elf + 用户程序 + 全新的 build/novix-hd.img
+   ```
+
+   `python build.py` 不带 `image` 只编译内核和用户程序，保留已有
+   `build/novix-hd.img`（账户和文件保留）。`python build.py image` 会
+   **清空**该盘上的账户和文件。
+
+2. **启动登录世界。**
+
+   ```powershell
+   python build.py run -smp 2
+   ```
+
+   内核会先跑完 60 项自检（`[TEST] ... ok`，随后 `GATES-OK` 与
+   `KTEST SUMMARY: 60/60 passed, 0 failed`），然后才启动
+   `init -> getty`。这段自检输出是正常的，可能持续几秒到十几秒，不是
+   卡死。单核用 `-smp 1`。
+
+3. **首次启动注册。** 新生成的 `build/novix-hd.img` 没有任何账户，getty
+   会进入注册向导：先输入两次 root 密码，再输入用户名（留空为仅 root
+   系统），然后输入两次新用户密码。看到
+   `Registration complete. Please log in.` 后 getty 重新拉起并显示
+   `login:`。以后再次启动不会重复注册向导。
+
+4. **登录与关机。** 输入用户名和密码（密码不回显），进入 osh
+   （`<user>@novix:/home/<user>$`，输入 `help` 查看支持的命令）。外部
+   工具都在 `/bin`：`ls` 不支持选项且只列当前目录，所以看根目录用
+   `ls /`，`ll`/`la`/`dir`/`ls -a` 均不存在；在 `/root` 下 `cd bin`
+   会失败，应使用 `cd /bin` 或 `ls /bin`。输入 `poweroff` 干净退出
+   QEMU。若 QEMU 卡住，用串口转义：按 `Ctrl+A`、松开、再按 `X`。
+
+5. **进入内核调试 shell（可选）。** 启动参数加 `console=debug` 会跳过
+   getty，在自检后进入 `novix>` 内核调试 shell：
+
+   ```powershell
+   ..\tools\qemu-pkg\qemu-system-x86_64.exe -kernel build\kernel.elf -m 128M `
+     -smp 2,sockets=2,cores=1,threads=1 -display none -device isa-debug-exit `
+     -drive file=build\novix-hd.img,format=raw,if=ide,index=0,media=disk `
+     -netdev user,id=n0 -device e1000,netdev=n0 -rtc base=localtime `
+     -append "root=/dev/hd0 interactive console=debug" -serial stdio
+   ```
+
+   常用命令：`ps`、`cpus`、`mem -v`、`spawn NAME`、`policy N`、`uptime`、
+   `poweroff`（`spawn` 可运行 `spawner`、`thread_hello`、`memhog`、
+   `fault_div`、`fault_segv`、`stackovf` 等）。注意：`spawn`、`policy`、
+   `kill` 只属于**内核调试 shell**（提示符 `novix>`），不是登录世界
+   osh 的内建命令；在 osh 里直接按名字运行 `/bin` 程序（如 `hello`、
+   `thread_hello`）。
+
+**磁盘与过期检查：** `build.py test` 与 `tools/test_shell.py` 使用各自的
+一次性磁盘（`build/test-hd.img`、`build/shell-hd.img`）；只有 `image`
+会重写交互盘 `build/novix-hd.img`。若用户态源码比
+`build/novix-hd.img` 新，`python build.py run` 会拒绝启动（退出码 2），
+提示先执行 `python build.py image`（或加 `-allow-stale` 强行启动旧
+`/bin`）。
+
+### 测试账号（`ktest`）
+
+普通交互盘 `build/novix-hd.img` **没有内置账户**（`demo` / `ktest` 只会在
+你完成注册向导后由你创建）。固定凭据只属于 `python tools/test_shell.py`
+每次启动时重建的一次性测试盘 `build/shell-hd.img`：
+
+| 账号 | 密码 | 何时存在 / 用途 |
+|---|---|---|
+| `ktest` | `ktest-pass` | `tools/test_shell.py` 会话 2：注册向导创建该 uid=100 用户（`/home/ktest`）；先故意输错一次密码，再用 `ktest-pass` 登录成功 |
+| `ktest`（改密后） | `smoke-pw-77` | 会话 2 执行 `passwd`（当前 `ktest-pass` → 新密码 `smoke-pw-77`）；会话 3 重启后验证只有 `smoke-pw-77` 能登录 |
+| `root` | `root-smoke-1` | 同一注册向导在会话 2 设置的 root 密码（测试本身不以 root 登录） |
+
+完整跑完 `python tools/test_shell.py` 后，shell 测试盘的 `ktest` 密码是
+`smoke-pw-77`（会话 3 的断言）；`ktest-pass` 是 `passwd` 改密前的初始
+密码。这些测试账号不在新生成的 `build/novix-hd.img` 上——那种盘请用
+注册向导创建的用户登录。若要恢复交互盘的出厂零账户状态，执行
+`python build.py image`（清空账户和文件），下一次 `python build.py run`
+会再次进入注册向导。
+
+### 生成可启动 ISO（`novix.iso`）
+
+`build.py iso` 把 `build/kernel.elf` 和 `grub.cfg` 打包成 GRUB multiboot
+ISO，输出到 `build/novix.iso`。需要 `grub-mkrescue`（`grub-pc-bin` +
+`grub-common`）和 `xorriso`；Windows 的 `tools/` 中没有打包这些工具。
+
+先在宿主构建内核，再在 Linux 环境中运行 `grub-mkrescue`：
+
+```powershell
+cd d:\Projects\LINUX-REDEVELOP\os
+python build.py
+
+# 一次性安装 WSL2（Ubuntu）里的工具；发行版名以 wsl -l -v 为准
+wsl -d Ubuntu-22.04 -u root -- bash -c "apt-get update -qq && apt-get install -y -qq grub-pc-bin grub-common xorriso mtools"
+```
+
+然后用下面任一种方式生成 ISO（如果仓库不在该路径，调整 `/mnt/d/...`）：
+
+```bash
+# 方式 A：在 WSL 里直接调用项目目标（WSL 内需要 python3）
+wsl -d Ubuntu-22.04 -- bash -c "cd /mnt/d/Projects/LINUX-REDEVELOP/os && python3 build.py iso"
+
+# 方式 B：手动复刻 cmd_iso（使用 Windows 侧构建的 kernel.elf）
+wsl -d Ubuntu-22.04 -- bash -c "cd /mnt/d/Projects/LINUX-REDEVELOP/os && \
+  mkdir -p build/iso/boot/grub && \
+  cp build/kernel.elf build/iso/boot/kernel.elf && \
+  cp grub.cfg build/iso/boot/grub/grub.cfg && \
+  grub-mkrescue build/iso -o build/novix.iso -volid NOVIX -quiet"
+```
+
+原生 Linux 宿主装好 GRUB 工具后，直接在 `os/` 下执行
+`python3 build.py iso`。
+
+在 `os/` 下用 QEMU 启动 ISO：
+
+```powershell
+..\tools\qemu-pkg\qemu-system-x86_64.exe -boot order=d -cdrom build\novix.iso `
+  -m 128M -smp 2,sockets=2,cores=1,threads=1 -display none -device isa-debug-exit `
+  -drive file=build\novix-hd.img,format=raw,if=ide,index=0,media=disk `
+  -netdev user,id=n0 -device e1000,netdev=n0 -rtc base=localtime -serial stdio
+```
+
+ISO 说明：
+
+- **必须加 `-boot order=d`**：挂了 FAT 盘时 SeaBIOS 会先试硬盘，而
+  `novix-hd.img` 的 MBR 没有引导代码，不优先从光驱启动会停在
+  `Booting from Hard Disk...`。
+- **显式指定 SMP 拓扑**（`-smp 2,sockets=2,cores=1,threads=1`）：
+  裸 `-smp 2` 下 SeaBIOS 的 MP 表可能只上报 1 个 CPU。
+- `grub.cfg` 有三个菜单项：默认 **run**（`root=/dev/hd0 interactive`，
+  正常登录世界）、**kernel self-test**（跑完全部门禁后停机）、
+  **kernel debug shell**（`console=debug`，自检后进入 `novix>`）。
+  交互菜单每次启动仍会先跑完整自检套件。
+- **纯 ISO 无盘启动也支持**：去掉 `-drive ...` 整行即可——内核回退
+  ramfs 根，initrd 带 `/bin` 和零账户 `/etc`，首次注册向导照常运行，
+  有盘相关测试如实跳过。
+- 如果缺少 `grub-mkrescue`，`python build.py iso` 会明确报告并返回
+  非零；QEMU `-kernel`（`build.py run` / `test`）仍是受测路径。
 
 ## 快速上手
 

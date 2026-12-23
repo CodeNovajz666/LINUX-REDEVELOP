@@ -26,6 +26,27 @@ thing.
 Novix 1.3.0 -- a real OS, grown out of a kernel module
 ```
 
+## Contents
+
+- [Quick start](#quick-start)
+  - [User mode vs kernel mode](#user-mode-vs-kernel-mode)
+  - [Interactive startup, step by step](#interactive-startup-step-by-step)
+  - [Test accounts (`ktest`)](#test-accounts-ktest)
+  - [Generate a bootable ISO (`novix.iso`)](#generate-a-bootable-iso-novixiso)
+  - [Try it in 60 seconds](#try-it-in-60-seconds)
+  - [First-boot sample output](#first-boot-sample-output)
+- [What actually works](#what-actually-works)
+- [What's new in 1.3.0](#whats-new-in-130)
+- [The road to 1.3.0](#the-road-to-130)
+- [Diagnostics & gates](#diagnostics--gates)
+- [Repository layout](#repository-layout)
+- [Design highlights](#design-highlights)
+- [How Novix still differs from a real OS](#how-novix-still-differs-from-a-real-os)
+- [Capacity & hard limits](#capacity--hard-limits)
+- [AI use](#ai-use)
+- [Read next](#read-next)
+- [License](#license)
+
 ## The road to 1.3.0
 
 Novix did not arrive as one big drop. It grew through 23 releases, each
@@ -231,7 +252,7 @@ python build.py test         # headless self-test: 60 tests, 2 CPUs; serial mark
 python build.py test -smp 1  # single-CPU regression run (60 tests)
 python build.py test -nonet  # NIC-less boot fallback (-nic none, 60 tests)
 python build.py verify       # full matrix: 2-CPU, 1-CPU, no-NIC and the 131-check shell suite
-python build.py run          # interactive: boot into the login world (getty)
+python build.py run -smp 2   # interactive: boot into the login world (default 2 CPUs; -smp 1 for one)
 python tools/test_shell.py   # 131 automated checks over three live serial sessions
                              # (NOVIX_QEMU_TRACE=1 also keeps a QEMU instruction trace)
 python build.py iso          # novix.iso via grub-mkrescue (needs grub-pc-bin + xorriso)
@@ -252,7 +273,218 @@ shell (`cd`, `logout`, `/bin` programs). Booting with the kernel
 argument `console=debug` skips getty and drops into the kernel debug
 shell instead (that is what session 1 of the shell test drives).
 
-Sample first boot (`python build.py run`, 2 CPUs):
+### User mode vs kernel mode
+
+Novix keeps the two x86 privilege levels strictly separate, and exposes
+two different interactive worlds. The kernel itself always runs in ring0;
+user programs run in ring3 and cross into the kernel through `int 0x80`
+syscalls.
+
+| | User mode (ring3) | Kernel mode (ring0) |
+|---|---|---|
+| How to enter | `python build.py run -smp 2` → `init → getty → login` → `osh` | QEMU with the kernel argument `console=debug` → self-tests → kernel shell |
+| Prompt | `root@novix:/root#` or `<user>@novix:/home/<user>$` | `novix>` |
+| What runs | `osh` and ELF64 programs from `/bin` | kernel code; shell commands inspect or control kernel state directly |
+| Privilege boundary | 57 syscalls (`int 0x80`) validate user pointers and enforce permissions | already inside the kernel |
+| Faults | a ring3 exception kills only the offending process (status `128+signo`) | a kernel-mode fault panics |
+| Typical commands | `help`, `cd`, `export`, `ls`, `cat`, `hello`, `thread_hello`, `ping`, `nc` | `help`, `ps`, `cpus`, `mem -v`, `spawn NAME`, `policy N`, `kill PID [SIGNO]`, `uptime`, `poweroff` |
+
+`osh` also has `ps`, `cpus`, `mem -v` and `upt` built-ins, but they still
+run in ring3: they fetch a kernel-formatted read-only report through
+syscalls 39–41. They are not the kernel debug shell. `spawn`, `policy` and
+the kernel `kill` exist **only** in the `novix>` kernel debug shell; in
+the login world run `/bin` programs by name (for example `spawner`,
+`hello`, `thread_hello`, `fault_div`). Use `help` in either prompt to see
+that prompt's real command set.
+
+### Interactive startup, step by step
+
+All commands are run from `os/`.
+
+1. **Build the project.** The first build (or any time you want a clean
+   zero-account disk) should rebuild the interactive FAT32 image too:
+
+   ```powershell
+   python build.py image    # kernel.elf + user programs + fresh build/novix-hd.img
+   ```
+
+   `python build.py` without `image` compiles the kernel and user programs
+   and keeps an existing `build/novix-hd.img` (accounts and files survive).
+   `python build.py image` **wipes** that disk's accounts and files.
+
+2. **Boot the login world.**
+
+   ```powershell
+   python build.py run -smp 2
+   ```
+
+   The kernel runs all 60 self-tests first (`[TEST] ... ok` lines, then
+   `GATES-OK` and `KTEST SUMMARY: 60/60 passed, 0 failed`) and only then
+   starts `init -> getty`. This self-test wall is normal and can take
+   several seconds, not a hang. Use `-smp 1` for the single-CPU boot.
+
+3. **Register on first boot.** A fresh `build/novix-hd.img` ships zero
+   accounts, so getty starts the registration wizard: set the root
+   password (twice), choose a username (empty name leaves a root-only
+   system), then set that user's password (twice). After
+   `Registration complete. Please log in.` getty respawns and shows
+   `login:`. The wizard never runs again on later boots.
+
+4. **Log in and shut down.** Enter your username and password (passwords
+   are not echoed), then use `osh` (`<user>@novix:/home/<user>$`; type
+   `help` to list the supported commands). External tools live in `/bin`:
+   `ls` has no flags and lists the current directory, so `ls /` lists the
+   root, `ll`/`la`/`dir`/`ls -a` are not available, and `cd bin` from
+   `/root` fails — use `cd /bin` or `ls /bin`. Run `poweroff` to leave
+   QEMU cleanly. If QEMU is stuck, use its serial escape: press `Ctrl+A`,
+   release, then press `X`.
+
+5. **Boot the kernel debug shell (optional).** Adding the kernel argument
+   `console=debug` skips getty and drops into the `novix>` kernel shell
+   after the self-tests:
+
+   ```powershell
+   ..\tools\qemu-pkg\qemu-system-x86_64.exe -kernel build\kernel.elf -m 128M `
+     -smp 2,sockets=2,cores=1,threads=1 -display none -device isa-debug-exit `
+     -drive file=build\novix-hd.img,format=raw,if=ide,index=0,media=disk `
+     -netdev user,id=n0 -device e1000,netdev=n0 -rtc base=localtime `
+     -append "root=/dev/hd0 interactive console=debug" -serial stdio
+   ```
+
+   Useful commands: `ps`, `cpus`, `mem -v`, `spawn NAME`, `policy N`,
+   `uptime`, `poweroff` (`spawn` can run `spawner`, `thread_hello`,
+   `memhog`, `fault_div`, `fault_segv`, `stackovf`, ...). Note that
+   `spawn`, `policy` and `kill` belong to the **kernel debug shell only**
+   (prompt `novix>`); they are not `osh` built-ins in the login world,
+   where you run `/bin` programs by name (e.g. `hello`, `thread_hello`).
+
+**Disk and stale check:** `build.py test` and `tools/test_shell.py` use
+their own throw-away disks (`build/test-hd.img`, `build/shell-hd.img`);
+only `image` rewrites the interactive `build/novix-hd.img`. If user-space
+sources are newer than `build/novix-hd.img`, `python build.py run` refuses
+to boot (exit 2) and asks for `python build.py image` (or pass
+`-allow-stale` to boot the old `/bin` anyway).
+
+### Test accounts (`ktest`)
+
+The normal interactive disk `build/novix-hd.img` has **no built-in
+account** (`demo`/`ktest` exist only after you finish the wizard and
+create them yourself). Fixed credentials belong to the throw-away shell
+test disk `build/shell-hd.img`, which `python tools/test_shell.py`
+regenerates from scratch on every run:
+
+| Account | Password | When it exists / is used |
+|---|---|---|
+| `ktest` | `ktest-pass` | `tools/test_shell.py` session 2: the registration wizard creates this uid-100 user (`/home/ktest`); after one wrong-password rejection, the test logs in with `ktest-pass` |
+| `ktest` (after `passwd`) | `smoke-pw-77` | session 2 runs `passwd` (`Current: ktest-pass` -> `New: smoke-pw-77`); session 3 reboots and proves only `smoke-pw-77` works after poweroff |
+| `root` | `root-smoke-1` | root password set by the same registration wizard in session 2 (tests do not log in as root) |
+
+So after a complete `python tools/test_shell.py` run, the shell-test disk's
+`ktest` password is `smoke-pw-77` (session 3's assertion); `ktest-pass` is
+the initial password before the `passwd` round-trip. These test accounts
+are not present on a freshly built `build/novix-hd.img` — log in there
+with the user you registered in the wizard. To return the interactive disk
+to the factory zero-account state, run `python build.py image` (it wipes
+accounts and files); the next `python build.py run` starts the registration
+wizard again.
+
+### Generate a bootable ISO (`novix.iso`)
+
+`build.py iso` packages `build/kernel.elf` and `grub.cfg` into a GRUB
+multiboot ISO at `build/novix.iso`. It requires `grub-mkrescue`
+(`grub-pc-bin` + `grub-common`) and `xorriso`; neither is bundled under
+`tools/` on Windows.
+
+First build the kernel on the host, then run `grub-mkrescue` inside a
+Linux environment:
+
+```powershell
+cd d:\Projects\LINUX-REDEVELOP\os
+python build.py
+
+# One-time WSL2 (Ubuntu) tool install; adjust the distro name to `wsl -l -v`
+wsl -d Ubuntu-22.04 -u root -- bash -c "apt-get update -qq && apt-get install -y -qq grub-pc-bin grub-common xorriso mtools"
+```
+
+Then generate the ISO using either path (adjust the `/mnt/d/...` path if
+your repository lives elsewhere):
+
+```bash
+# Path A: the project target inside WSL (needs python3 in WSL)
+wsl -d Ubuntu-22.04 -- bash -c "cd /mnt/d/Projects/LINUX-REDEVELOP/os && python3 build.py iso"
+
+# Path B: replicate cmd_iso manually (uses the Windows-built kernel.elf)
+wsl -d Ubuntu-22.04 -- bash -c "cd /mnt/d/Projects/LINUX-REDEVELOP/os && \
+  mkdir -p build/iso/boot/grub && \
+  cp build/kernel.elf build/iso/boot/kernel.elf && \
+  cp grub.cfg build/iso/boot/grub/grub.cfg && \
+  grub-mkrescue build/iso -o build/novix.iso -volid NOVIX -quiet"
+```
+
+On a native Linux host with GRUB tools installed, just run
+`python3 build.py iso` from `os/`.
+
+Boot the ISO in QEMU from `os/`:
+
+```powershell
+..\tools\qemu-pkg\qemu-system-x86_64.exe -boot order=d -cdrom build\novix.iso `
+  -m 128M -smp 2,sockets=2,cores=1,threads=1 -display none -device isa-debug-exit `
+  -drive file=build\novix-hd.img,format=raw,if=ide,index=0,media=disk `
+  -netdev user,id=n0 -device e1000,netdev=n0 -rtc base=localtime -serial stdio
+```
+
+ISO notes:
+
+- **`-boot order=d` is required** when a FAT disk is attached: SeaBIOS
+  tries the hard disk first and `novix-hd.img`'s MBR has no boot code, so
+  without CD-first it stops at `Booting from Hard Disk...`.
+- **Use an explicit SMP topology** (`-smp 2,sockets=2,cores=1,threads=1`):
+  plain `-smp 2` makes SeaBIOS's MP table report only one CPU.
+- `grub.cfg` provides three menu entries: default **run** (`root=/dev/hd0
+  interactive`, the normal login world), **kernel self-test** (all gates,
+  then halts), and **kernel debug shell** (`console=debug`, `novix>`
+  after the gates). Interactive entries still run the full self-test suite
+  before the login/shell prompt on every boot.
+- **Pure ISO without a disk works too**: remove the `-drive ...` line.
+  The kernel falls back to the ramfs root, the initrd carries `/bin` and
+  the zero-account `/etc`, and the first-boot registration wizard runs
+  normally; disk-specific tests skip honestly.
+- If `grub-mkrescue` is missing, `python build.py iso` reports that and
+  exits non-zero; QEMU `-kernel` (`build.py run` / `test`) is the tested
+  boot path.
+
+### Try it in 60 seconds
+
+```bash
+cd os
+python build.py run -smp 2
+```
+
+Register root and a user at the prompts, then type:
+
+```text
+cat /etc/motd | grep Novix > /tmp/x
+cat /tmp/x
+ls /bin | head
+cpus
+hello &
+jobs
+wait
+cat /proc/meminfo
+nc
+ping 10.0.2.2 2
+sleep 30
+```
+
+Press `Ctrl+C` while `sleep 30` runs: only the foreground job dies
+(status 130), while the shell prompt and any background jobs survive.
+Type `poweroff` to shut the guest down cleanly. If QEMU itself is stuck,
+use its serial escape: press `Ctrl+A`, release, then press `X`.
+
+### First-boot sample output
+
+A first boot with `python build.py run -smp 2` (passwords are not echoed;
+the typing here is illustrative):
 
 ```
 This is a fresh Novix system -- no user accounts exist yet.
@@ -298,34 +530,6 @@ ktest@novix:/home/ktest$ logout
 Novix 1.3.0 (tty1) -- authorized users only
 login:
 ```
-
-## Try it in 60 seconds
-
-```bash
-cd os
-python build.py run
-```
-
-Register root and a user at the prompts, then type:
-
-```text
-cat /etc/motd | grep Novix > /tmp/x
-cat /tmp/x
-ls /bin | head
-cpus
-hello &
-jobs
-wait
-cat /proc/meminfo
-nc
-ping 10.0.2.2 2
-sleep 30
-```
-
-Press `Ctrl+C` while `sleep 30` runs: only the foreground job dies
-(status 130), while the shell prompt and any background jobs survive.
-Type `poweroff` to shut the guest down cleanly. If QEMU itself is stuck,
-use its serial escape: press `Ctrl+A`, release, then press `X`.
 
 ## Diagnostics & gates
 
