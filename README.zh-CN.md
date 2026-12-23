@@ -30,8 +30,10 @@ Novix 1.3.0 -- a real OS, grown out of a kernel module
 《从光盘启动到进程回收》
 https://www.alipan.com/s/FNN9BAJUSHK
 提取码: s9x4
-《NovixOS真机演示》
 
+《NovixOS v1.3.0真机演示》
+https://www.alipan.com/s/tipvWB9G1aD
+提取码: 50ci
 ## 走向 1.3.0 的这条路
 
 Novix 不是一次成型，而是经过 23 个版本逐步长出来的：每一版收口一个
